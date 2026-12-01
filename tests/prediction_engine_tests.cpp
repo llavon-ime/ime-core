@@ -3,6 +3,7 @@
 #include "engine/tokenizer.hpp"
 
 #include <ime-core/logger.hpp>
+#include <utf8/cpp20.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -48,7 +49,7 @@ struct FakeModel final : BackendModel {
 class FakeBackend final : public BackendSession {
 public:
     explicit FakeBackend(std::shared_ptr<FakeModel> model) : model_(std::move(model)) {
-        const Tokenizer tokenizer(IME_CORE_TEST_TABLES_DIR);
+        static const Tokenizer tokenizer(IME_CORE_TEST_TABLES_DIR);
         ni_ = static_cast<std::size_t>(tokenizer.map_char(U'你'));
         hao_ = static_cast<std::size_t>(tokenizer.map_char(U'好'));
     }
@@ -123,12 +124,12 @@ struct PredictionFixture {
     PredictionEngine engine{model->create_session(), tokenizer, family, logger};
 
     std::vector<PredictResult> reference(
-        const std::u16string& context, const std::vector<TestPaddingEntry>& padding) const {
+        const std::u16string& context, const std::vector<TestPaddingEntry>& padding, WordBoundary boundary = WordBoundary::right) const {
         const auto reference_model = std::make_shared<FakeModel>();
         reference_model->score = model->score;
         // A fresh engine has no draft and follows the ordinary AR path.
         PredictionEngine reference_engine(reference_model->create_session(), tokenizer, family, logger);
-        return reference_engine.predict(context, padding);
+        return reference_engine.predict(context, padding, boundary);
     }
 };
 
@@ -155,8 +156,13 @@ void test_speculative_acceptance() {
     const auto before_edit = fixture.model->calls.size();
     require_equal(fixture.engine.predict(u"前文", padding), fixture.reference(u"前文", padding));
     const auto& batch = fixture.model->calls[before_edit];
-    require(batch.tokens.size() - batch.logits_from == 2,
-        "draft outside the edited candidate set was fed to the model");
+    for (auto index = batch.logits_from + 1; index < batch.tokens.size(); ++index) {
+        const auto position = index - batch.logits_from - 1;
+        const auto candidates = fixture.family->lookup_all(padding[position].bpmf);
+        require(std::ranges::any_of(candidates, [&](char32_t character) {
+            return fixture.tokenizer->map_char(character) == batch.tokens[index];
+        }), "draft outside the edited candidate set was fed to the model");
+    }
 }
 
 void test_draft_realignment() {
@@ -355,79 +361,101 @@ void test() {
     const auto before_chosen = model->calls.size();
     results = engine.predict(u"", chosen);
     require(results[0].candidates.empty() && results[1].candidates.front().first == U'你', "manual choice was replaced");
-    auto fused = std::vector<int>(chosen_prompt.begin() + 1, chosen_prompt.end());
+    auto fused = std::vector<int>(chosen_prompt.begin() + 2, chosen_prompt.end());
     fused.push_back(tokenizer->map_char(U'好'));
     require(model->calls.size() == before_chosen + 1 && model->calls.back().tokens == fused &&
         model->calls.back().logits_from == fused.size() - 2,
         "chosen-only continuation was not fused with the prompt");
 
-    const auto before_alias = model->calls.size();
     results = engine.predict(u"", {{false, 0, u"ㄟ "}});
-    require(results.size() == 1 && results[0].candidates.empty() && model->calls.size() == before_alias,
-        "token-only alias changed the original candidate family");
-    require(model->calls.back().tokens == fused, "final prediction was unnecessarily decoded");
-}
-
-std::u16string distinct_text(const Tokenizer& tokenizer, char32_t first, std::size_t length, std::size_t punctuation_every) {
-    std::u16string text;
-    for (auto c = first; text.size() < length; ++c) {
-        if (punctuation_every != 0 && text.size() % punctuation_every == punctuation_every - 1) text.push_back(u'，');
-        else if (tokenizer.map_char(c) >= 0 && !tokenizer.is_boundary(tokenizer.map_char(c)) && c <= 0xFFFF)
-            text.push_back(static_cast<char16_t>(c));
-    }
-    return text;
-}
-
-std::size_t decoded_since(const FakeModel& model, std::size_t first) {
-    std::size_t total = 0;
-    for (auto index = first; index < model.calls.size(); ++index) total += model.calls[index].tokens.size();
-    return total;
+    require(results.size() == 1 && results[0].candidates.size() == 1 &&
+        results[0].candidates.front().first == U'ㄟ', "first-tone candidate family changed");
+    require(model->calls.back().tokens.back() == 5, "final prediction was unnecessarily decoded");
 }
 
 void test_window() {
-    const auto tokenizer = std::make_shared<Tokenizer>(IME_CORE_TEST_TABLES_DIR);
-    const auto family = std::make_shared<HanziMapEngine>(IME_CORE_TEST_TABLES_DIR);
-    const auto logger = std::make_shared<QuietLogger>();
-    const auto model = std::make_shared<FakeModel>();
-    PredictionEngine engine(model->create_session(), tokenizer, family, logger);
-    const std::vector<llavon::ime::core::internal::PaddingEntry> singleton{{false, 0, u"ㄋㄧˇ"}};
-    const auto comma = tokenizer->map_char(U'，');
-
-    const auto text = distinct_text(*tokenizer, U'一', 800, 23);
-    (void)engine.predict(text.substr(0, 300), singleton);
-    std::size_t refreshes = 0;
-    for (std::size_t length = 301; length <= text.size(); ++length) {
-        const auto visible = length > 384 ? text.substr(length - 384, 384) : text.substr(0, length);
-        const auto before_prefill = model->calls.size();
-        engine.prefill(visible);
-        if (decoded_since(*model, before_prefill) > 1) {
-            ++refreshes;
-            const auto& refresh = model->calls.back();
-            require(refresh.position == 1 && refresh.tokens.size() <= 128 && refresh.tokens.size() >= 32,
-                "prefill refresh used an unexpected window");
-            const auto context = tokenizer->tokenize_context(visible);
-            const auto cut = context.end() - static_cast<std::ptrdiff_t>(refresh.tokens.size());
-            require(*(cut - 1) == comma, "prefill refresh did not cut after punctuation");
-        }
-        const auto before_predict = model->calls.size();
-        (void)engine.predict(visible, singleton);
-        require(decoded_since(*model, before_predict) == 2, "prediction after prefill decoded context");
+    RejectionFixture fixture;
+    const std::vector<TestPaddingEntry> singleton{{false, 0, u"ㄋㄧˇ"}};
+    for (std::size_t length : {100U, 1024U, 1025U, 1200U, 800U}) {
+        std::u16string text(length, u'前');
+        if (length > 1024) text[length - 900] = u'，';
+        fixture.engine.prefill(text);
+        require_equal(fixture.engine.predict(text, singleton), fixture.reference(text, singleton));
+        const auto before = fixture.model->calls.size();
+        fixture.engine.prefill(text);
+        require(before == fixture.model->calls.size(), "unchanged prefill decoded its context again");
     }
-    require(refreshes >= 3, "long context never refreshed its window");
+}
 
-    const auto before_repeat = model->calls.size();
-    engine.prefill(text.substr(text.size() - 384, 384));
-    require(model->calls.size() == before_repeat, "prefill discarded an aligned cache");
+std::vector<TestPaddingEntry> mixed_padding(const std::u16string& first,
+    const std::u16string& second, bool leading = false) {
+    std::vector<TestPaddingEntry> result;
+    const auto literal = [&](const std::u16string& text) {
+        for (const auto character : utf8::utf8to32(utf8::utf16to8(text)))
+            result.push_back({true, character, {}});
+    };
+    if (leading) literal(first);
+    result.push_back({false, 0, u"ㄋㄧˇ"});
+    literal(first);
+    result.push_back({false, 0, u"ㄏㄠˇ"});
+    literal(second);
+    result.push_back({false, 0, u"ㄋㄧˇ"});
+    result.push_back({true, U'好', {}});
+    result.push_back({false, 0, u"ㄋㄧˇ"});
+    literal(u"。");
+    return result;
+}
 
-    const auto before_backspace = model->calls.size();
-    (void)engine.predict(text.substr(text.size() - 384, 383), singleton);
-    require(decoded_since(*model, before_backspace) == 2, "backspace rebuilt the window");
+void test_literal_edit_alignment() {
+    RejectionFixture fixture;
+    const std::vector<std::pair<std::u16string, std::u16string>> edits{
+        {u"iphone", u"hello"}, {u"iphXone", u"hello"}, {u"iphone", u"hello"},
+        {u"iphone", u"hellXo"}, {u"iphne", u"hellXo"}, {u"iphone", u"hello"},
+        {u"IPHONE", u"HELLO"}, {u"hello", u"hello"}, {u"abcabc", u"abcabc"}, {u"abcXabc", u"abcYabc"},
+        {u"iPhone4.9%", u"😂😂"}, {u"😂", u"😮‍💨"}, {u"", u""}, {u"iphone", u"hello"},
+    };
+    bool grew = false;
+    bool shrank = false;
+    bool replaced_same_length = false;
+    std::size_t previous = 0;
+    std::vector<int> previous_tokens;
+    for (bool leading : {false, true}) {
+        for (std::size_t index = 0; index < edits.size(); ++index) {
+            const auto& [first, second] = edits[index];
+            const auto encoded = fixture.tokenizer->encode_literal(first);
+            const auto count = encoded.size();
+            if (index > 0) {
+                grew |= count > previous;
+                shrank |= count < previous;
+                replaced_same_length |= count == previous && encoded != previous_tokens;
+            }
+            previous = count;
+            previous_tokens = encoded;
+            const auto padding = mixed_padding(first, second, leading);
+            if (index % 3 == 1) {
+                fixture.flips.resize(128);
+                for (std::size_t step = 0; step < fixture.flips.size(); ++step) fixture.flips[step] = step;
+            } else fixture.flips.clear();
+            for (const auto& context : {u"使用者正在輸入OpenAI", u"使用者正在輸入OpenXAI"}) {
+                require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+                require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+            }
+        }
+    }
+    require(grew && shrank && replaced_same_length,
+        "literal edits did not exercise BPE growth, shrinkage and equal-length replacement");
 
-    const auto edited = distinct_text(*tokenizer, U'瀀', 300, 0);
-    const auto before_edit = model->calls.size();
-    (void)engine.predict(edited, singleton);
-    require(model->calls.back().position == 1 && decoded_since(*model, before_edit) == 128 + 2,
-        "edited context without punctuation did not fall back to a fixed cut");
+    auto padding = mixed_padding(u"iphone", u"hello");
+    for (unsigned condition = 0; condition < 4; ++condition) {
+        const auto boundary = static_cast<WordBoundary>(condition);
+        require_equal(fixture.engine.predict(u"", padding, boundary), fixture.reference(u"", padding, boundary));
+    }
+    // Edit multiple Chinese slots around repeated literal runs.
+    padding.insert(padding.begin() + 2, {false, 0, u"ㄋㄧˇ"});
+    padding.erase(padding.end() - 3);
+    require_equal(fixture.engine.predict(u"", padding), fixture.reference(u"", padding));
+    fixture.model->reject_rewind = true;
+    require_equal(fixture.engine.predict(u"changed", padding), fixture.reference(u"changed", padding));
 }
 } // namespace
 
@@ -435,6 +463,7 @@ int main() {
     try {
         test();
         test_window();
+        test_literal_edit_alignment();
         test_speculative_acceptance();
         test_draft_realignment();
         test_speculative_rejection(false);

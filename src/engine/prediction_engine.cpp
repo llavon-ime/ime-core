@@ -2,6 +2,7 @@
 
 #include "../bopomofo/bopomofo.hpp"
 #include "tokenizer.hpp"
+#include "slot_alignment.hpp"
 
 #include <ime-core/logger.hpp>
 
@@ -11,15 +12,9 @@
 #include <map>
 #include <stdexcept>
 #include <utility>
+#include <utf8/cpp20.h>
 
 namespace llavon::ime::core::internal {
-
-namespace {
-constexpr std::size_t refresh_window_length = 256;
-constexpr std::size_t maximum_window_length = 320;
-constexpr std::size_t retained_window_length = 128;
-constexpr std::size_t minimum_window_length = 32;
-} // namespace
 
 PredictionEngine::PredictionEngine(
     std::unique_ptr<BackendSession> backend,
@@ -52,13 +47,7 @@ void PredictionEngine::ready() {
 void PredictionEngine::prefill(const std::u16string& context) {
     const auto start = Clock::now();
     const auto context_tokens = tokenizer_->tokenize_context(context);
-    auto window_start = select_window(context_tokens);
-    if (context_tokens.size() - window_start >= refresh_window_length) {
-        window_start += boundary_cut(std::span(context_tokens).subspan(window_start));
-    }
-    window_.assign(
-        context_tokens.begin() + static_cast<std::ptrdiff_t>(window_start),
-        context_tokens.end());
+    window_ = context_tokens;
     const auto prompt = window_prompt();
     if (prompt.size() <= cached_.size() &&
         std::equal(prompt.begin(), prompt.end(), cached_.begin())) {
@@ -80,55 +69,60 @@ void PredictionEngine::prefill(const std::u16string& context) {
 
 std::vector<PredictResult> PredictionEngine::predict(
     const std::u16string& context,
-    const std::vector<PaddingEntry>& padding) {
+    const std::vector<PaddingEntry>& padding,
+    WordBoundary boundary) {
     const auto start = Clock::now();
     const auto context_tokens = tokenizer_->tokenize_context(context);
-    window_.assign(
-        context_tokens.begin() + static_cast<std::ptrdiff_t>(select_window(context_tokens)),
-        context_tokens.end());
+    window_ = context_tokens;
     auto prompt = window_prompt();
-    tokenizer_->append_padding(prompt, padding);
+    const auto composition = tokenizer_->encode_composition(padding);
+    Tokenizer::append_composition(prompt, composition, boundary);
     logger_->log(
         LogInformation::context,
-        [tokenizer = tokenizer_, context, prompt, count = padding.size()] {
+        [tokenizer = tokenizer_, context, prompt] {
             const auto captured = utf8::utf16to8(context);
             return std::to_string(captured.size()) + '\n' + captured +
-                utf8::utf16to8(tokenizer->detokenize_context(prompt, count));
+                utf8::utf16to8(tokenizer->detokenize_context(prompt));
         });
 
     struct Prepared {
         std::vector<int> tokens;
         std::map<int, char32_t> characters;
-        int chosen = -1;
+        std::vector<int> forced;
     };
 
-    std::vector<Prepared> prepared(padding.size());
+    std::vector<Prepared> prepared(composition.units.size());
+    // Prefix sums project stable Chinese slots and variable literal runs into
+    // exact answer-token offsets. These offsets also identify verification rows.
+    std::vector<std::size_t> answer_offsets(prepared.size() + 1, 0);
     bool needs_logits = false;
     std::size_t last_prediction = 0;
-    for (std::size_t index = 0; index < padding.size(); ++index) {
+    for (std::size_t index = 0; index < prepared.size(); ++index) {
         auto& entry = prepared[index];
-        if (padding[index].is_chosen) {
-            entry.chosen = tokenizer_->map_char(padding[index].chosen_char);
+        const auto& unit = composition.units[index];
+        if (!unit.is_reading) {
+            entry.forced = unit.tokens;
+            answer_offsets[index + 1] = answer_offsets[index] + entry.forced.size();
             continue;
         }
-        for (const auto character : hanzi_map_->lookup_all(padding[index].bpmf)) {
+        for (const auto character : hanzi_map_->lookup_all(padding[unit.source_begin].bpmf)) {
             const auto token = tokenizer_->map_char(character);
             if (token < 0) {
                 continue;
             }
-            entry.tokens.push_back(token);
-            entry.characters.emplace(token, character);
+            if (entry.characters.emplace(token, character).second) entry.tokens.push_back(token);
         }
         if (!entry.tokens.empty()) {
             needs_logits = true;
             last_prediction = index;
         }
+        answer_offsets[index + 1] = answer_offsets[index] + (entry.tokens.empty() ? 0 : 1);
     }
 
     std::vector<PredictResult> results(padding.size());
     if (!needs_logits) {
         draft_.clear();
-        draft_padding_.clear();
+        draft_slots_.clear();
         return results;
     }
 
@@ -137,7 +131,7 @@ std::vector<PredictResult> PredictionEngine::predict(
         std::size_t drafted = 0;
     };
 
-    const auto draft = aligned_draft(padding);
+    const auto draft = aligned_draft(composition.slot_tokens);
     // Only feed a contiguous, valid draft. The last prediction's token is
     // never needed as input, matching the ordinary AR cache layout.
     const auto speculation = [&](std::size_t first) {
@@ -145,20 +139,22 @@ std::vector<PredictResult> PredictionEngine::predict(
         result.tokens.reserve(last_prediction - std::min(first, last_prediction));
         for (std::size_t index = first; index < last_prediction; ++index) {
             const auto& entry = prepared[index];
-            if (padding[index].is_chosen) {
-                if (entry.chosen >= 0) result.tokens.push_back(entry.chosen);
+            const auto& unit = composition.units[index];
+            if (!unit.is_reading) {
+                result.tokens.insert(result.tokens.end(), entry.forced.begin(), entry.forced.end());
             } else if (!entry.tokens.empty()) {
-                if (std::ranges::find(entry.tokens, draft[index]) == entry.tokens.end()) {
+                const auto token = draft[unit.slot.value()];
+                if (std::ranges::find(entry.tokens, token) == entry.tokens.end()) {
                     break;
                 }
-                result.tokens.push_back(draft[index]);
+                result.tokens.push_back(token);
                 ++result.drafted;
             }
         }
         return result;
     };
 
-    std::vector<int> next_draft(padding.size(), -1);
+    std::vector<int> next_draft(composition.slot_tokens.size(), -1);
     std::size_t drafted = 0;
     std::size_t accepted = 0;
     std::size_t verify_batches = 0;
@@ -172,20 +168,14 @@ std::vector<PredictResult> PredictionEngine::predict(
             ++verify_batches;
         }
         std::size_t base = prompt.size();
-        std::size_t row = 0;
+        std::size_t verification_first = 0;
         std::vector<int> pending;
         pending.reserve(padding.size());
-        for (std::size_t index = 0; index < padding.size(); ++index) {
+        for (std::size_t index = 0; index < prepared.size(); ++index) {
             const auto& entry = prepared[index];
-            if (padding[index].is_chosen) {
-                next_draft[index] = entry.chosen;
-                if (entry.chosen >= 0) {
-                    if (verifying) {
-                        ++row;
-                    } else {
-                        pending.push_back(entry.chosen);
-                    }
-                }
+            const auto& unit = composition.units[index];
+            if (!unit.is_reading) {
+                if (!verifying) pending.insert(pending.end(), entry.forced.begin(), entry.forced.end());
                 continue;
             }
             if (entry.tokens.empty()) {
@@ -202,20 +192,20 @@ std::vector<PredictResult> PredictionEngine::predict(
                     drafted += continuation.drafted;
                     ++verify_batches;
                     verifying = true;
-                    row = 0;
+                    verification_first = index;
                 }
                 pending.clear();
             }
+            const auto row = answer_offsets[index] - answer_offsets[verification_first];
             const auto probabilities = masked_predict(
                 entry.tokens, verifying ? backend_->logits_at(row) : backend_->logits());
             for (const auto& [token, probability] : probabilities) {
-                results[index].candidates.emplace_back(
+                results[unit.source_begin].candidates.emplace_back(
                     entry.characters.at(token), probability);
             }
             const auto prediction = probabilities.front().first;
-            next_draft[index] = prediction;
+            next_draft[unit.slot.value()] = prediction;
             if (verifying && row < continuation.tokens.size() && prediction == continuation.tokens[row]) {
-                ++row;
                 ++accepted;
             } else {
                 if (verifying && row < continuation.tokens.size()) {
@@ -228,7 +218,7 @@ std::vector<PredictResult> PredictionEngine::predict(
             }
         }
         draft_ = std::move(next_draft);
-        draft_padding_ = padding;
+        draft_slots_ = composition.slot_tokens;
     } catch (...) {
         reset();
         throw;
@@ -253,54 +243,16 @@ void PredictionEngine::reset() noexcept {
     cached_.clear();
     window_.clear();
     draft_.clear();
-    draft_padding_.clear();
+    draft_slots_.clear();
     backend_->clear();
 }
 
-std::size_t PredictionEngine::select_window(std::span<const int> context) const {
-    std::size_t best_start = 0;
-    std::size_t best_length = 0;
-    for (std::size_t start = 0; start < context.size() && best_length < window_.size(); ++start) {
-        const auto length = static_cast<std::size_t>(
-            std::ranges::mismatch(context.subspan(start), window_).in2 - window_.begin());
-        if (length >= best_length) {
-            best_start = start;
-            best_length = length;
-        }
-    }
-    const bool reusable = best_length >= std::min(window_.size(), minimum_window_length);
-    if (reusable && context.size() - best_start <= maximum_window_length) {
-        return best_start;
-    }
-    return context.size() > refresh_window_length ? boundary_cut(context) : 0;
-}
-
-std::vector<int> PredictionEngine::aligned_draft(const std::vector<PaddingEntry>& padding) const {
-    std::vector<int> aligned(padding.size(), -1);
-    const auto limit = std::min(padding.size(), draft_padding_.size());
-    const auto prefix = static_cast<std::size_t>(
-        std::ranges::mismatch(padding, draft_padding_).in1 - padding.begin());
-    std::size_t suffix = 0;
-    while (suffix < limit - prefix &&
-           padding[padding.size() - 1 - suffix] == draft_padding_[draft_padding_.size() - 1 - suffix]) {
-        ++suffix;
-    }
-    std::copy_n(draft_.begin(), prefix, aligned.begin());
-    std::copy_n(draft_.end() - static_cast<std::ptrdiff_t>(suffix), suffix,
-        aligned.end() - static_cast<std::ptrdiff_t>(suffix));
+std::vector<int> PredictionEngine::aligned_draft(std::span<const int> slots) const {
+    std::vector<int> aligned(slots.size(), -1);
+    const auto mapping = align_atomic_slots(draft_slots_, slots);
+    for (std::size_t index = 0; index < slots.size(); ++index)
+        if (mapping[index]) aligned[index] = draft_[*mapping[index]];
     return aligned;
-}
-
-std::size_t PredictionEngine::boundary_cut(std::span<const int> context) const {
-    const auto first = context.size() - std::min(context.size(), retained_window_length);
-    const auto last = context.size() - std::min(context.size(), minimum_window_length);
-    const auto candidates = context.subspan(first, last - first);
-    const auto boundary = std::ranges::find_if(
-        candidates, [this](int token) { return tokenizer_->is_boundary(token); });
-    if (boundary == candidates.end()) {
-        return first;
-    }
-    return first + static_cast<std::size_t>(boundary - candidates.begin()) + 1;
 }
 
 void PredictionEngine::align_cache(const std::vector<int>& prompt, std::span<const int> draft) {

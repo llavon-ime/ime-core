@@ -39,6 +39,11 @@ std::int64_t EncodingTables::token_for_character(char32_t character) const {
     return token == -1 ? impl_->tokenizer.unknown_token_id() : token;
 }
 
+std::vector<std::int64_t> EncodingTables::encode_literal(const std::u16string& text) const {
+    const auto tokens = impl_->tokenizer.encode_literal(text);
+    return {tokens.begin(), tokens.end()};
+}
+
 std::vector<std::pair<char32_t, std::int64_t>>
 EncodingTables::candidates_for_reading(const std::u16string& reading) const {
     std::vector<std::pair<char32_t, std::int64_t>> result;
@@ -51,6 +56,10 @@ EncodingTables::candidates_for_reading(const std::u16string& reading) const {
 
 std::int64_t EncodingTables::pad_token_id() const {
     return impl_->tokenizer.pad_token_id();
+}
+
+std::int64_t EncodingTables::eos_token_id() const {
+    return impl_->tokenizer.eos_token_id();
 }
 
 bool EncodingTables::tokens_fit_vocabulary(std::int64_t vocabulary_size) const {

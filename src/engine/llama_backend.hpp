@@ -213,7 +213,9 @@ private:
     llama_context* new_context(std::uint32_t size, std::uint32_t batch, std::uint32_t sequences = 1) {
         if (sequences > llama_max_parallel_sequences()) throw std::invalid_argument("llama sequence count exceeds supported range");
         auto params = llama_context_default_params();
-        std::uint32_t length = params.n_ctx;
+        const auto native_length = llama_model_n_ctx_train(model_.get());
+        if (native_length <= 0) throw std::runtime_error("llama model has no context capacity");
+        auto length = static_cast<std::uint32_t>(native_length);
         if (size != 0) length = size;
         else if (paths_->context_length() != 0) length = paths_->context_length();
         if (length > std::numeric_limits<std::uint32_t>::max() / sequences)
@@ -351,14 +353,27 @@ public:
         std::span<const int> tokens, std::size_t position, std::size_t logits_from) override {
         logits_.clear();
         context_->with([&](llama_context* context) {
-            model_->decode(context, tokens, position, sequence_, logits_from);
+            const auto capacity = static_cast<std::size_t>(llama_n_ctx_seq(context));
+            if (tokens.empty() || logits_from >= tokens.size() || position > capacity ||
+                tokens.size() > capacity - position) throw std::invalid_argument("invalid llama decode extent");
+            const auto chunk_size = static_cast<std::size_t>(llama_n_batch(context));
+            if (chunk_size == 0) throw std::runtime_error("llama context has no batch capacity");
             const auto vocabulary = model_->vocabulary_size();
+            if (tokens.size() - logits_from > logits_.max_size() / vocabulary)
+                throw std::length_error("llama logits output is too large");
             logits_.resize((tokens.size() - logits_from) * vocabulary);
-            // Copy every requested row while the shared context is locked.
-            for (std::size_t index = logits_from; index < tokens.size(); ++index) {
-                const auto* values = llama_get_logits_ith(context, static_cast<std::int32_t>(index));
-                if (!values) throw std::runtime_error("llama returned no logits");
-                std::copy_n(values, vocabulary, logits_.data() + (index - logits_from) * vocabulary);
+            // Long context prefills may exceed n_batch. Copy requested rows
+            // before the next chunk invalidates the backend's output buffer.
+            for (std::size_t offset = 0; offset < tokens.size();) {
+                const auto chunk = tokens.subspan(offset, std::min(chunk_size, tokens.size() - offset));
+                const auto first_output = logits_from > offset ? std::min(logits_from - offset, chunk.size() - 1) : 0;
+                model_->decode(context, chunk, position + offset, sequence_, first_output);
+                for (auto index = std::max(logits_from, offset); index < offset + chunk.size(); ++index) {
+                    const auto* values = llama_get_logits_ith(context, static_cast<std::int32_t>(index - offset));
+                    if (!values) throw std::runtime_error("llama returned no logits");
+                    std::copy_n(values, vocabulary, logits_.data() + (index - logits_from) * vocabulary);
+                }
+                offset += chunk.size();
             }
         });
     }

@@ -35,10 +35,7 @@ public:
             throw std::runtime_error("tables directory not found: " + tables_dir_.string());
         }
 
-        require_file(tables_dir_ / "tokens" / "chars.json");
-        require_file(tables_dir_ / "tokens" / "latin.json");
-        require_file(tables_dir_ / "tokens" / "special_tokens.json");
-        require_file(tables_dir_ / "tokens" / "bpmf.json");
+        require_file(tables_dir_ / "tokenizer-v2.json");
         require_file(tables_dir_ / "bopomofo_char.json");
 
         if (threads_ == 0) throw std::runtime_error("threads must be positive");

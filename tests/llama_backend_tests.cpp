@@ -35,33 +35,48 @@ void run(const std::filesystem::path& model_path, bool gpu) {
     if (gpu && !model->runtime_info().gpu_offload) {
         throw std::runtime_error("requested GPU backend is unavailable");
     }
-    // Quantized CPU matrix/vector kernels can differ more than FP16 kernels.
-    // Candidate probabilities are checked separately below with a tighter bound.
-    tests::verify_batch_logits(*model, 0.25F);
     const auto tokenizer = std::make_shared<Tokenizer>(*paths);
+    auto probe = tokenizer->tokenize(u"", {{false, 0, u"ㄋㄧˇ"}, {false, 0, u"ㄏㄠˇ"}});
+    probe.push_back(tokenizer->map_char(U'你'));
+    probe.push_back(tokenizer->map_char(U'好'));
+    // Only request answer rows; prompt positions have no supervised logits.
+    // Q4 CPU matrix/vector kernels quantize activations differently. Compare
+    // the complete vocabulary distributions (total variation <= 1%); raw
+    // logits may also differ by an irrelevant additive constant. Candidate
+    // probabilities below still have the separate 0.025 bound.
+    tests::verify_batch_logits(*model, 0.01F, true, probe);
     const auto family = std::make_shared<HanziMapEngine>(*paths);
     const auto logger = std::make_shared<QuietLogger>();
     PredictionEngine engine(model->create_session(), tokenizer, family, logger);
     using Entry = llavon::ime::core::internal::PaddingEntry;
-    std::vector<Entry> padding;
-    for (const auto& reading : {u"ㄋㄧˇ", u"ㄏㄠˇ", u"ㄕˋ", u"ㄐㄧㄝˋ", u"ㄋㄧˇ", u"ㄏㄠˇ"}) {
-        padding.push_back({false, 0, reading});
+    const auto compare = [&](const std::vector<Entry>& entries) {
         PredictionEngine reference(model->create_session(), tokenizer, family, logger);
-        const auto expected = reference.predict(u"", padding);
-        const auto actual = engine.predict(u"", padding);
+        const auto expected = reference.predict(u"", entries);
+        const auto actual = engine.predict(u"", entries);
         for (std::size_t index = 0; index < actual.size(); ++index) {
-            if (actual[index].candidates.size() != expected[index].candidates.size()) {
+            if (actual[index].candidates.size() != expected[index].candidates.size())
                 throw std::runtime_error("speculation changed candidate mask");
-            }
             for (const auto& [character, probability] : actual[index].candidates) {
                 const auto found = std::ranges::find(expected[index].candidates, character,
                     &std::pair<char32_t, float>::first);
-                if (found == expected[index].candidates.end() ||
-                    std::abs(probability - found->second) > 0.025F) {
+                if (found == expected[index].candidates.end() || std::abs(probability - found->second) > 0.025F)
                     throw std::runtime_error("speculative probabilities differ from AR");
-                }
             }
         }
+    };
+    std::vector<Entry> padding;
+    for (const auto& reading : {u"ㄋㄧˇ", u"ㄏㄠˇ", u"ㄕˋ", u"ㄐㄧㄝˋ", u"ㄋㄧˇ", u"ㄏㄠˇ"}) {
+        padding.push_back({false, 0, reading});
+        compare(padding);
+    }
+    for (const auto& literal : {U"iphone", U"iphXone", U"iphone", U"iphne", U"IPHONE"}) {
+        padding = {{false, 0, u"ㄋㄧˇ"}};
+        for (const auto* character = literal; *character != 0; ++character)
+            padding.push_back({true, *character, {}});
+        padding.push_back({false, 0, u"ㄏㄠˇ"});
+        padding.push_back({false, 0, u"ㄋㄧˇ"});
+        compare(padding);
+        compare(padding);
     }
 }
 } // namespace

@@ -26,10 +26,12 @@ public:
     std::vector<std::int64_t> tokenize(
         const std::u16string& context,
         const std::vector<PaddingEntry>& padding) const;
+    std::vector<std::int64_t> encode_literal(const std::u16string& text) const;
     std::int64_t token_for_character(char32_t character) const;
     std::vector<std::pair<char32_t, std::int64_t>> candidates_for_reading(
         const std::u16string& reading) const;
     std::int64_t pad_token_id() const;
+    std::int64_t eos_token_id() const;
     bool tokens_fit_vocabulary(std::int64_t vocabulary_size) const;
 
 private:

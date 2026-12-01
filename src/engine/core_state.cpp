@@ -41,7 +41,7 @@ CoreState::CoreState(CoreConfig config) : logger_(std::move(config.logger)) {
     hanzi_map_ = std::move(hanzi_map);
     if (!tokenizer_->tokens_fit_vocabulary(
             static_cast<std::int64_t>(model_->vocabulary_size()))) {
-        throw std::runtime_error("IME token tables exceed model vocabulary");
+        throw std::runtime_error("model vocabulary does not match tokenizer vocabulary");
     }
 }
 

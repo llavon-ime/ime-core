@@ -36,12 +36,13 @@ void Session::ready() { impl_->engine.ready(); }
 void Session::prefill(const std::u16string& context) { impl_->engine.prefill(context); }
 
 std::vector<Prediction> Session::predict(const std::u16string& context,
-                                       const std::vector<PaddingEntry>& padding) {
+                                       const std::vector<PaddingEntry>& padding,
+                                       WordBoundary boundary) {
     std::vector<internal::PaddingEntry> entries;
     entries.reserve(padding.size());
     for (const auto& entry : padding)
         entries.push_back({entry.chosen, entry.chosen_char, entry.bopomofo});
-    auto predictions = impl_->engine.predict(context, entries);
+    auto predictions = impl_->engine.predict(context, entries, boundary);
     std::vector<Prediction> result;
     result.reserve(predictions.size());
     for (auto& prediction : predictions) result.push_back({std::move(prediction.candidates)});

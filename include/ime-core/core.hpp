@@ -80,6 +80,13 @@ struct PaddingEntry {
     std::u16string bopomofo;
 };
 
+enum class WordBoundary : std::uint8_t {
+    unrestricted = 0,
+    right = 1,
+    left = 2,
+    both = 3,
+};
+
 struct Prediction {
     std::vector<std::pair<char32_t, float>> candidates;
 };
@@ -98,7 +105,8 @@ public:
     void prefill(const std::u16string& context);
     std::vector<Prediction> predict(
         const std::u16string& context,
-        const std::vector<PaddingEntry>& padding);
+        const std::vector<PaddingEntry>& padding,
+        WordBoundary boundary = WordBoundary::right);
 
 private:
     class Impl;
