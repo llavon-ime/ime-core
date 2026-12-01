@@ -25,7 +25,7 @@
 namespace core = llavon::ime::core;
 
 core::Core engine{core::CoreConfig{
-    .model_path = "llavon-ime-llama-250m-Q4_K_M.gguf",
+    .model_path = "llavon-ime-v2-250m-Q4_K_M.gguf",
     .tables_dir = "share/ime-core/tables",
     .logger = std::make_shared<MyLogger>(),  // 必填，實作 core::Logger
 }};
