@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,6 +12,17 @@
 namespace llavon::ime::core {
 
 class Logger;
+
+class ModelVocabularyMismatch final : public std::runtime_error {
+public:
+    ModelVocabularyMismatch(std::size_t model_tokens, std::size_t tokenizer_tokens);
+    std::size_t model_tokens() const noexcept { return model_tokens_; }
+    std::size_t tokenizer_tokens() const noexcept { return tokenizer_tokens_; }
+
+private:
+    std::size_t model_tokens_;
+    std::size_t tokenizer_tokens_;
+};
 
 enum class InferenceProvider : std::uint8_t {
     llama_cpp,

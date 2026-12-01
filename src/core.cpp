@@ -5,10 +5,16 @@
 #include "engine/tokenizer.hpp"
 
 #include <memory>
+#include <format>
 #include <stdexcept>
 #include <utility>
 
 namespace llavon::ime::core {
+
+ModelVocabularyMismatch::ModelVocabularyMismatch(std::size_t model_tokens, std::size_t tokenizer_tokens)
+    : std::runtime_error(std::format("model vocabulary has {} tokens; tokenizer requires {}",
+          model_tokens, tokenizer_tokens)),
+      model_tokens_(model_tokens), tokenizer_tokens_(tokenizer_tokens) {}
 
 class Core::Impl final {
 public:

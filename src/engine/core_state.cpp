@@ -33,11 +33,12 @@ CoreState::CoreState(CoreConfig config) : logger_(std::move(config.logger)) {
     auto hanzi_loading = std::async(std::launch::async, [paths] {
         return std::make_shared<HanziMapEngine>(*paths);
     });
-    model_ = create_backend_model(config.inference_provider, paths, tokenizer_->output_range());
+    model_ = create_backend_model(config.inference_provider, paths,
+        tokenizer_->output_range(), tokenizer_->vocabulary_size());
     hanzi_map_ = hanzi_loading.get();
     if (!tokenizer_->tokens_fit_vocabulary(
             static_cast<std::int64_t>(model_->vocabulary_size()))) {
-        throw std::runtime_error("model vocabulary does not match tokenizer vocabulary");
+        throw ModelVocabularyMismatch(model_->vocabulary_size(), tokenizer_->vocabulary_size());
     }
 }
 

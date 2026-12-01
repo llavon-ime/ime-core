@@ -83,7 +83,8 @@ public:
         return result;
     }
 
-    explicit LlamaModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range = {}) : paths_(std::move(paths)) {
+    explicit LlamaModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range = {},
+        std::size_t input_vocabulary = 0) : paths_(std::move(paths)) {
         if (!paths_) throw std::invalid_argument("llama model paths are required");
         initialize();
         auto params = llama_model_default_params();
@@ -120,6 +121,8 @@ public:
         if (!model_) throw std::runtime_error("Failed to load llama model");
         vocab_ = llama_model_get_vocab(model_.get());
         if (!vocab_ || llama_vocab_n_tokens(vocab_) <= 0) throw std::runtime_error("llama model has no vocabulary");
+        if (input_vocabulary != 0 && vocabulary_size() != input_vocabulary)
+            throw ModelVocabularyMismatch(vocabulary_size(), input_vocabulary);
         output_range_ = output_range.resolve(vocabulary_size());
         const auto active = offload ? selected : select_cpu();
         if (!active.device) throw std::runtime_error("Failed to identify active llama inference device");

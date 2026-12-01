@@ -141,6 +141,9 @@ KV 僅保留重新編碼後仍完全相同的 prompt token 前綴；變動之後
 
 ## 輸出計算
 
+模型的輸入詞表大小會在建立推論 context 與 Vulkan 預熱之前核對。不相容時拋出
+`ModelVocabularyMismatch`，其中保留模型與 tokenizer 的 token 數，呼叫端可據此處理模型升級。
+
 LM head 只投影詞表 `output_chars` 到 `output_reserved` 結束的連續區段，範圍由詞表讀取，
 不綁定測試模型尺寸。輸入 embedding 與 token ID 仍使用完整詞表；候選評分會扣除輸出起始 ID，
 對應到縮小後的 logits 欄位。llama.cpp 的量化權重直接取 row view，LoRA 使用原始權重查找 adapter

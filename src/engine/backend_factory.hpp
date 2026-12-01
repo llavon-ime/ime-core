@@ -14,7 +14,7 @@ class CorePaths;
 
 std::shared_ptr<BackendModel> create_backend_model(
     InferenceProvider provider,
-    std::shared_ptr<const CorePaths> paths, OutputRange output_range);
+    std::shared_ptr<const CorePaths> paths, OutputRange output_range, std::size_t input_vocabulary);
 
 std::vector<InferenceDeviceInfo> enumerate_backend_devices(InferenceProvider provider);
 

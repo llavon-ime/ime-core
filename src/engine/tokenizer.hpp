@@ -60,6 +60,7 @@ public:
     // Only characters in the output sections may be candidate outputs.
     int map_char(char32_t character) const;
     OutputRange output_range() const noexcept { return output_range_; }
+    std::size_t vocabulary_size() const noexcept { return token_bytes_.size(); }
     int syllable_token(std::u16string_view reading) const;
     bool tokens_fit_vocabulary(std::int64_t size) const noexcept;
     static constexpr int pad_token_id() noexcept { return 0; }

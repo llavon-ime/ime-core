@@ -13,7 +13,8 @@ namespace llavon::ime::core::internal {
 
 class MlxModel final : public BackendModel {
 public:
-    explicit MlxModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range = {});
+    explicit MlxModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range = {},
+        std::size_t input_vocabulary = 0);
     ~MlxModel() override;
     MlxModel(const MlxModel&) = delete;
     MlxModel& operator=(const MlxModel&) = delete;

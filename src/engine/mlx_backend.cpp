@@ -162,8 +162,8 @@ struct LayerCache {
 
 class MlxModel::Impl {
 public:
-    explicit Impl(const CorePaths& paths, OutputRange output_range)
-        : Impl(paths, select_device(paths), output_range) {}
+    explicit Impl(const CorePaths& paths, OutputRange output_range, std::size_t input_vocabulary)
+        : Impl(paths, select_device(paths), output_range, input_vocabulary) {}
 
     const InferenceRuntimeInfo& runtime_info() const noexcept {
         return runtime_;
@@ -227,7 +227,8 @@ public:
     }
 
 private:
-    Impl(const CorePaths& paths, const DeviceSelection& selection, OutputRange output_range)
+    Impl(const CorePaths& paths, const DeviceSelection& selection, OutputRange output_range,
+        std::size_t input_vocabulary)
         : device_(selection.device),
           stream_(mx::new_thread_unsafe_stream(device_)),
           runtime_{
@@ -242,6 +243,8 @@ private:
         prepare_weights(weights);
         weights_ = std::move(weights);
         validate_weights();
+        if (input_vocabulary != 0 && vocabulary_size() != input_vocabulary)
+            throw ModelVocabularyMismatch(vocabulary_size(), input_vocabulary);
         materialize_weights();
         output_range_ = output_range.resolve(vocabulary_size());
         output_weight_ = mx::slice(weights_.at("output.weight"),
@@ -634,12 +637,13 @@ private:
     std::size_t offset_ = 0;
 };
 
-MlxModel::MlxModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range) {
+MlxModel::MlxModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range,
+    std::size_t input_vocabulary) {
     if (!paths) {
         throw std::invalid_argument("MLX model paths are required");
     }
     const std::lock_guard lock(executor_mutex());
-    impl_ = std::make_unique<Impl>(*paths, output_range);
+    impl_ = std::make_unique<Impl>(*paths, output_range, input_vocabulary);
 }
 
 MlxModel::~MlxModel() {
