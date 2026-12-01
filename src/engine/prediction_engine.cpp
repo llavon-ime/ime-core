@@ -154,6 +154,19 @@ std::vector<PredictResult> PredictionEngine::predict(
         return result;
     };
 
+    // Each requested row predicts a reading, possibly after a multi-token BPE
+    // literal. Rows at fixed outputs are omitted, while offsets retain the full
+    // answer sequence for exact KV rewind on a rejected draft.
+    const auto output_rows = [&](std::size_t first, std::size_t draft_size) {
+        std::vector<std::size_t> rows;
+        for (std::size_t index = first; index <= last_prediction; ++index) {
+            const auto offset = answer_offsets[index] - answer_offsets[first];
+            if (offset > draft_size) break;
+            if (!prepared[index].tokens.empty()) rows.push_back(offset);
+        }
+        return rows;
+    };
+
     std::vector<int> next_draft(composition.slot_tokens.size(), -1);
     std::size_t drafted = 0;
     std::size_t accepted = 0;
@@ -161,7 +174,7 @@ std::vector<PredictResult> PredictionEngine::predict(
     std::size_t ar_predictions = 0;
     try {
         auto continuation = speculation(0);
-        align_cache(prompt, continuation.tokens);
+        align_cache(prompt, continuation.tokens, output_rows(0, continuation.tokens.size()));
         bool verifying = !continuation.tokens.empty();
         if (continuation.drafted > 0) {
             drafted += continuation.drafted;
@@ -169,6 +182,7 @@ std::vector<PredictResult> PredictionEngine::predict(
         }
         std::size_t base = prompt.size();
         std::size_t verification_first = 0;
+        std::size_t verification_row = 0;
         std::vector<int> pending;
         pending.reserve(padding.size());
         for (std::size_t index = 0; index < prepared.size(); ++index) {
@@ -188,7 +202,8 @@ std::vector<PredictResult> PredictionEngine::predict(
                     ++ar_predictions;
                 } else {
                     base = cached_.size() + pending.size();
-                    decode_draft(pending, continuation.tokens);
+                    decode_draft(pending, continuation.tokens, output_rows(index, continuation.tokens.size()));
+                    verification_row = 0;
                     drafted += continuation.drafted;
                     ++verify_batches;
                     verifying = true;
@@ -196,22 +211,23 @@ std::vector<PredictResult> PredictionEngine::predict(
                 }
                 pending.clear();
             }
-            const auto row = answer_offsets[index] - answer_offsets[verification_first];
+            const auto answer_offset = answer_offsets[index] - answer_offsets[verification_first];
             const auto probabilities = masked_predict(
-                entry.tokens, verifying ? backend_->logits_at(row) : backend_->logits());
+                entry.tokens, verifying ? backend_->logits_at(verification_row++) : backend_->logits(),
+                backend_->output_token_begin());
             for (const auto& [token, probability] : probabilities) {
                 results[unit.source_begin].candidates.emplace_back(
                     entry.characters.at(token), probability);
             }
             const auto prediction = probabilities.front().first;
             next_draft[unit.slot.value()] = prediction;
-            if (verifying && row < continuation.tokens.size() && prediction == continuation.tokens[row]) {
+            if (verifying && answer_offset < continuation.tokens.size() && prediction == continuation.tokens[answer_offset]) {
                 ++accepted;
             } else {
-                if (verifying && row < continuation.tokens.size()) {
+                if (verifying && answer_offset < continuation.tokens.size()) {
                     // The current row has the correct prefix. Discard the
                     // wrong draft token and every KV entry depending on it.
-                    rewind_cache(base + row);
+                    rewind_cache(base + answer_offset);
                 }
                 verifying = false;
                 pending.push_back(prediction);
@@ -244,6 +260,7 @@ void PredictionEngine::reset() noexcept {
     window_.clear();
     draft_.clear();
     draft_slots_.clear();
+    logits_at_cache_end_ = false;
     backend_->clear();
 }
 
@@ -255,40 +272,51 @@ std::vector<int> PredictionEngine::aligned_draft(std::span<const int> slots) con
     return aligned;
 }
 
-void PredictionEngine::align_cache(const std::vector<int>& prompt, std::span<const int> draft) {
+void PredictionEngine::align_cache(const std::vector<int>& prompt, std::span<const int> draft,
+    std::span<const std::size_t> rows) {
+    if (cached_ == prompt && draft.empty() && rows.size() == 1 && rows.front() == 0 && logits_at_cache_end_)
+        return;
     std::size_t common = 0;
     while (common < cached_.size() && common < prompt.size() &&
            cached_[common] == prompt[common]) {
         ++common;
     }
-    if (common == prompt.size() && (common < cached_.size() || !draft.empty()) && common > 0) {
+    if (common == prompt.size() && (common < cached_.size() || !draft.empty() || !rows.empty()) && common > 0) {
         --common;
     }
     if (common < cached_.size()) {
+        logits_at_cache_end_ = false;
         if (!backend_->rewind(common)) {
             backend_->clear();
             common = 0;
         }
         cached_.resize(common);
     }
-    if (draft.empty()) {
-        decode(std::span(prompt).subspan(common));
+    if (draft.empty() && rows.empty()) {
+        decode(std::span(prompt).subspan(common), false);
         return;
     }
-    // Recompute SEP even for an unchanged prompt. Earlier prompt rows need no
-    // output head; requested row zero must predict the first output token.
-    decode_draft(std::span(prompt).subspan(common), draft);
+    // Recompute SEP when verification needs it, even for an unchanged prompt.
+    // Answer offset zero maps to the SEP input row, which predicts answer token zero.
+    decode_draft(std::span(prompt).subspan(common), draft, rows);
 }
 
-void PredictionEngine::decode_draft(std::span<const int> prefix, std::span<const int> draft) {
+void PredictionEngine::decode_draft(std::span<const int> prefix, std::span<const int> draft,
+    std::span<const std::size_t> rows) {
+    if (prefix.empty()) throw std::logic_error("draft verification requires a prefix token");
     std::vector<int> feed(prefix.begin(), prefix.end());
     feed.insert(feed.end(), draft.begin(), draft.end());
-    backend_->decode_with_logits(feed, cached_.size(), prefix.size() - 1);
+    std::vector<std::size_t> input_rows;
+    input_rows.reserve(rows.size());
+    for (const auto row : rows) input_rows.push_back(prefix.size() - 1 + row);
+    backend_->decode_rows(feed, cached_.size(), input_rows);
+    logits_at_cache_end_ = !input_rows.empty() && input_rows.back() == feed.size() - 1;
     cached_.insert(cached_.end(), feed.begin(), feed.end());
     last_touch_ = Clock::now();
 }
 
 void PredictionEngine::rewind_cache(std::size_t position) {
+    logits_at_cache_end_ = false;
     if (backend_->rewind(position)) {
         cached_.resize(position);
         return;
@@ -297,26 +325,29 @@ void PredictionEngine::rewind_cache(std::size_t position) {
     const std::vector<int> prefix(cached_.begin(), cached_.begin() + static_cast<std::ptrdiff_t>(position));
     backend_->clear();
     cached_.clear();
-    decode(prefix);
+    decode(prefix, false);
 }
 
-void PredictionEngine::decode(std::span<const int> tokens) {
+void PredictionEngine::decode(std::span<const int> tokens, bool output) {
     if (tokens.empty()) {
         return;
     }
-    backend_->decode(tokens, cached_.size());
+    if (output) backend_->decode(tokens, cached_.size());
+    else backend_->decode_rows(tokens, cached_.size(), {});
+    logits_at_cache_end_ = output;
     cached_.insert(cached_.end(), tokens.begin(), tokens.end());
     last_touch_ = Clock::now();
 }
 
 std::vector<std::pair<int, float>> PredictionEngine::masked_predict(
-    std::span<const int> candidates, std::span<const float> logits) {
+    std::span<const int> candidates, std::span<const float> logits, std::size_t first_token) {
     float maximum = -INFINITY;
     for (const int token : candidates) {
-        if (token < 0 || static_cast<std::size_t>(token) >= logits.size()) {
+        if (token < 0 || static_cast<std::size_t>(token) < first_token ||
+            static_cast<std::size_t>(token) - first_token >= logits.size()) {
             throw std::runtime_error("candidate token exceeds model vocabulary");
         }
-        const auto value = logits[static_cast<std::size_t>(token)];
+        const auto value = logits[static_cast<std::size_t>(token) - first_token];
         if (!std::isfinite(value)) {
             throw std::runtime_error("model returned non-finite logits");
         }
@@ -328,7 +359,7 @@ std::vector<std::pair<int, float>> PredictionEngine::masked_predict(
     float sum = 0;
     for (const int token : candidates) {
         const auto probability = std::exp(
-            logits[static_cast<std::size_t>(token)] - maximum);
+            logits[static_cast<std::size_t>(token) - first_token] - maximum);
         probabilities.emplace_back(token, probability);
         sum += probability;
     }

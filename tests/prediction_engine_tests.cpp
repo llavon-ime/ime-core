@@ -32,7 +32,7 @@ public:
 class FakeBackend;
 
 struct FakeModel final : BackendModel {
-    struct Decode { std::size_t position; std::vector<int> tokens; std::size_t logits_from; };
+    struct Decode { std::size_t position; std::vector<int> tokens; std::size_t logits_from; std::vector<std::size_t> rows; };
     std::vector<Decode> calls;
     std::vector<std::size_t> rewinds;
     int clears = 0;
@@ -63,20 +63,20 @@ public:
         values_.clear();
         return true;
     }
-    void decode(std::span<const int> tokens, std::size_t position) override {
-        decode_with_logits(tokens, position, tokens.empty() ? 0 : tokens.size() - 1);
-    }
-    void decode_with_logits(
-        std::span<const int> tokens, std::size_t position, std::size_t logits_from) override {
+    void decode_rows(std::span<const int> tokens, std::size_t position,
+        std::span<const std::size_t> rows) override {
         if (position != prefix_.size()) throw std::logic_error("incorrect cache position");
-        if (tokens.empty() || logits_from >= tokens.size()) throw std::invalid_argument("invalid logits extent");
-        model_->calls.push_back({position, {tokens.begin(), tokens.end()}, logits_from});
+        if (tokens.empty()) throw std::invalid_argument("invalid logits extent");
+        validate_output_rows(rows, tokens.size());
+        model_->calls.push_back({position, {tokens.begin(), tokens.end()},
+            rows.empty() ? tokens.size() : rows.front(), {rows.begin(), rows.end()}});
         const auto vocabulary = model_->vocabulary_size();
-        values_.assign((tokens.size() - logits_from) * vocabulary, 0);
+        values_.assign(rows.size() * vocabulary, 0);
+        std::size_t output = 0;
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             prefix_.push_back(tokens[index]);
-            if (index < logits_from) continue;
-            auto row = std::span(values_).subspan((index - logits_from) * vocabulary, vocabulary);
+            if (output == rows.size() || index != rows[output]) continue;
+            auto row = std::span(values_).subspan(output++ * vocabulary, vocabulary);
             row[ni_] = 10;
             row[hao_] = 9;
             if (model_->score) model_->score(prefix_, row);
@@ -364,7 +364,7 @@ void test() {
     auto fused = std::vector<int>(chosen_prompt.begin() + 2, chosen_prompt.end());
     fused.push_back(tokenizer->map_char(U'好'));
     require(model->calls.size() == before_chosen + 1 && model->calls.back().tokens == fused &&
-        model->calls.back().logits_from == fused.size() - 2,
+        model->calls.back().rows == std::vector<std::size_t>{fused.size() - 1},
         "chosen-only continuation was not fused with the prompt");
 
     results = engine.predict(u"", {{false, 0, u"ㄟ "}});
@@ -457,6 +457,28 @@ void test_literal_edit_alignment() {
     fixture.model->reject_rewind = true;
     require_equal(fixture.engine.predict(u"changed", padding), fixture.reference(u"changed", padding));
 }
+
+void test_sparse_output_rows() {
+    for (const bool leading : {false, true}) {
+        PredictionFixture fixture;
+        fixture.engine.prefill(u"前文");
+        require(fixture.model->calls.size() == 1 && fixture.model->calls.front().rows.empty(),
+            "context prefill requested an unused output head");
+        const auto padding = mixed_padding(u"iphone", u"hello", leading);
+        (void)fixture.engine.predict(u"前文", padding);
+        const auto before = fixture.model->calls.size();
+        require_equal(fixture.engine.predict(u"前文", padding), fixture.reference(u"前文", padding));
+        require(fixture.model->calls.size() == before + 1, "valid mixed draft was not fused");
+        const auto& call = fixture.model->calls.back();
+        const auto first = fixture.tokenizer->encode_literal(u"iphone").size();
+        const auto second = fixture.tokenizer->encode_literal(u"hello").size();
+        const auto start = leading ? first : 0;
+        const std::vector<std::size_t> expected{
+            start, start + 1 + first, start + 2 + first + second, start + 4 + first + second};
+        require(call.rows == expected, "fixed BPE or chosen-character outputs still requested logits");
+        require(call.rows.back() == call.tokens.size() - 1, "final Chinese prediction row was omitted");
+    }
+}
 } // namespace
 
 int main() {
@@ -464,6 +486,7 @@ int main() {
         test();
         test_window();
         test_literal_edit_alignment();
+        test_sparse_output_rows();
         test_speculative_acceptance();
         test_draft_realignment();
         test_speculative_rejection(false);

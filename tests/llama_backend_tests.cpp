@@ -36,18 +36,25 @@ void run(const std::filesystem::path& model_path, bool gpu) {
         throw std::runtime_error("requested GPU backend is unavailable");
     }
     const auto tokenizer = std::make_shared<Tokenizer>(*paths);
-    auto probe = tokenizer->tokenize(u"", {{false, 0, u"ㄋㄧˇ"}, {false, 0, u"ㄏㄠˇ"}});
+    auto probe = tokenizer->tokenize(u"", {
+        {false, 0, u"ㄋㄧˇ"}, {false, 0, u"ㄏㄠˇ"}, {false, 0, u"ㄋㄧˇ"}});
     probe.push_back(tokenizer->map_char(U'你'));
     probe.push_back(tokenizer->map_char(U'好'));
-    // Only request answer rows; prompt positions have no supervised logits.
+    // All three requested rows predict Chinese. A completed answer predicts EOS,
+    // whose global ID lies outside the restricted head.
     // Q4 CPU matrix/vector kernels quantize activations differently. Compare
     // the complete vocabulary distributions (total variation <= 1%); raw
     // logits may also differ by an irrelevant additive constant. Candidate
     // probabilities below still have the separate 0.025 bound.
-    tests::verify_batch_logits(*model, 0.01F, true, probe);
+    const std::vector<int> correction{tokenizer->map_char(U'妳'), tokenizer->map_char(U'好')};
+    tests::verify_batch_logits(*model, 0.01F, true, probe, correction);
+    const auto restricted = std::make_shared<LlamaModel>(paths, tokenizer->output_range());
+    tests::verify_output_projection(*model, *restricted, probe,
+        tokenizer->output_range().first, tokenizer->output_range().count, 0.0001F);
+    tests::verify_batch_logits(*restricted, 0.01F, true, probe, correction);
     const auto family = std::make_shared<HanziMapEngine>(*paths);
     const auto logger = std::make_shared<QuietLogger>();
-    PredictionEngine engine(model->create_session(), tokenizer, family, logger);
+    PredictionEngine engine(restricted->create_session(), tokenizer, family, logger);
     using Entry = llavon::ime::core::internal::PaddingEntry;
     const auto compare = [&](const std::vector<Entry>& entries) {
         PredictionEngine reference(model->create_session(), tokenizer, family, logger);

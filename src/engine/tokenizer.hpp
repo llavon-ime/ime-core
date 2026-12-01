@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../utils/core_paths.hpp"
+#include "output_range.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,7 @@ public:
 
     // Only characters in the output sections may be candidate outputs.
     int map_char(char32_t character) const;
+    OutputRange output_range() const noexcept { return output_range_; }
     int syllable_token(std::u16string_view reading) const;
     bool tokens_fit_vocabulary(std::int64_t size) const noexcept;
     static constexpr int pad_token_id() noexcept { return 0; }
@@ -78,6 +80,7 @@ private:
     std::unordered_map<std::uint64_t, Merge> merges_;
     std::vector<std::string> token_bytes_;
     std::vector<bool> text_tokens_;
+    OutputRange output_range_;
     int byte_base_ = 0;
     std::size_t max_span_chars_ = 0;
     bool split_digits_ = true;

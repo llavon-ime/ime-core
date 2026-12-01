@@ -145,6 +145,9 @@ Tokenizer::Tokenizer(const std::filesystem::path& tables_directory) {
     }
     if (static_cast<std::size_t>(end) != model.tokens.size() || model.sections[0].end != 32 ||
         model.sections[6].end - model.sections[6].start != 256) invalid_vocabulary();
+    output_range_ = {static_cast<std::size_t>(model.sections[1].start),
+        static_cast<std::size_t>(model.sections[2].end - model.sections[1].start)};
+    if (output_range_.count == 0) invalid_vocabulary();
     byte_base_ = model.sections[6].start;
     token_bytes_.resize(model.tokens.size());
     text_tokens_.resize(model.tokens.size(), false);

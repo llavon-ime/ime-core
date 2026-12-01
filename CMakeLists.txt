@@ -61,6 +61,7 @@ add_library(ime-core STATIC
     src/engine/core_state.cpp
     src/engine/core_state.hpp
     src/engine/engine.hpp
+    src/engine/output_range.hpp
     src/engine/llama_backend.hpp
     src/engine/prediction_engine.cpp
     src/engine/prediction_engine.hpp

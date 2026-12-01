@@ -27,18 +27,14 @@ CoreState::CoreState(CoreConfig config) : logger_(std::move(config.logger)) {
         config.gpu_layers,
         config.inference_device,
         config.sessions_per_context);
-    // Table loading is independent of backend initialization and model preparation.
-    // Return owned results so a failure in either branch cannot leave background
-    // work accessing a partially constructed CoreState.
-    auto tables_loading = std::async(std::launch::async, [paths] {
-        return std::pair{
-            std::make_shared<Tokenizer>(*paths),
-            std::make_shared<HanziMapEngine>(*paths)};
+    // The tokenizer defines the output projection before any backend graph is
+    // prepared. Candidate tables can still load concurrently with the model.
+    tokenizer_ = std::make_shared<Tokenizer>(*paths);
+    auto hanzi_loading = std::async(std::launch::async, [paths] {
+        return std::make_shared<HanziMapEngine>(*paths);
     });
-    model_ = create_backend_model(config.inference_provider, paths);
-    auto [tokenizer, hanzi_map] = tables_loading.get();
-    tokenizer_ = std::move(tokenizer);
-    hanzi_map_ = std::move(hanzi_map);
+    model_ = create_backend_model(config.inference_provider, paths, tokenizer_->output_range());
+    hanzi_map_ = hanzi_loading.get();
     if (!tokenizer_->tokens_fit_vocabulary(
             static_cast<std::int64_t>(model_->vocabulary_size()))) {
         throw std::runtime_error("model vocabulary does not match tokenizer vocabulary");

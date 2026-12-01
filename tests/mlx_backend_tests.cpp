@@ -51,7 +51,7 @@ public:
             return mx::astype(mx::reshape(data, {rows, columns}, cpu), mx::float16, cpu);
         };
         constexpr int hidden = 32;
-        constexpr int vocabulary = 18546;
+        constexpr int vocabulary = 32768;
         weights.emplace("token_embd.weight", matrix(vocabulary, hidden, 0.1F));
         weights.emplace("output.weight", matrix(vocabulary, hidden, 0.7F));
         weights.emplace("output_norm.weight", mx::ones({hidden}, mx::float16, cpu));
@@ -128,10 +128,13 @@ void run(const Fixture& fixture, bool gpu) {
         std::filesystem::path{}, 64, 2, gpu ? -2 : 0);
     const auto model = std::make_shared<MlxModel>(paths);
     tests::verify_batch_logits(*model, 0.015F);
-    require(model->vocabulary_size() == 18546, "vocabulary rows changed");
+    require(model->vocabulary_size() == 32768, "vocabulary rows changed");
     require(model->runtime_info().gpu_offload == gpu, "unexpected inference device");
     MlxBackend full(model), incremental(model), other(model);
     const std::vector<int> prompt{1, 300, 301, 3, 500, 501};
+    const auto restricted = std::make_shared<MlxModel>(paths, OutputRange{32, 13399});
+    tests::verify_output_projection(*model, *restricted, prompt, 32, 13399, 0.015F);
+    tests::verify_batch_logits(*restricted, 0.015F);
     full.decode(prompt, 0);
     const std::vector<float> expected(full.logits().begin(), full.logits().end());
     incremental.decode(std::span(prompt).first(3), 0);
@@ -167,7 +170,7 @@ void run(const Fixture& fixture, bool gpu) {
     if (second_error) std::rethrow_exception(second_error);
 
     PredictionEngine engine(
-        model->create_session(),
+        restricted->create_session(),
         std::make_shared<Tokenizer>(*paths),
         std::make_shared<HanziMapEngine>(*paths),
         std::make_shared<QuietLogger>());
@@ -187,15 +190,16 @@ void run(const Fixture& fixture, bool gpu) {
         require(std::abs(sum - 1.0F) < 1e-5F, "masked probabilities do not sum to one");
     }
     const auto alias = engine.predict(u"", {{false, 0, u"ㄟ "}});
-    require(alias.size() == 1 && alias.front().candidates.empty(), "MLX alias changed candidate character");
+    require(alias.size() == 1 && alias.front().candidates.size() == 1 &&
+        alias.front().candidates.front().first == U'ㄟ', "MLX alias changed candidate character");
 }
 
 void installed_model(const std::filesystem::path& path, bool gpu) {
     const auto mlx_paths = std::make_shared<CorePaths>(
         path, IME_CORE_TEST_TABLES_DIR, std::filesystem::path{}, 512, 8, gpu ? -2 : 0);
-    const auto mlx_model = std::make_shared<MlxModel>(mlx_paths);
-    require(mlx_model->runtime_info().gpu_offload == gpu, "installed model used an unexpected device");
     const auto tokenizer = std::make_shared<Tokenizer>(*mlx_paths);
+    const auto mlx_model = std::make_shared<MlxModel>(mlx_paths, tokenizer->output_range());
+    require(mlx_model->runtime_info().gpu_offload == gpu, "installed model used an unexpected device");
     const auto family = std::make_shared<HanziMapEngine>(*mlx_paths);
     const auto logger = std::make_shared<QuietLogger>();
     PredictionEngine engine(mlx_model->create_session(), tokenizer, family, logger);
@@ -245,7 +249,8 @@ void installed_model(const std::filesystem::path& path, bool gpu) {
     }
     const std::vector<llavon::ime::core::internal::PaddingEntry> aliases{{false, 0, u"ㄟ "}, {false, 0, u"ㄋㄜ "}};
     const auto particle = engine.predict(u"", aliases);
-    require(particle.size() == 2 && particle[0].candidates.empty() &&
+    require(particle.size() == 2 && particle[0].candidates.size() == 1 &&
+        particle[0].candidates.front().first == U'ㄟ' &&
         !particle[1].candidates.empty() && particle[1].candidates.front().first == U'呢', "installed-model aliases regressed");
     compare(particle, aliases);
     const std::vector<llavon::ime::core::internal::PaddingEntry> reading{{false, 0, u"ㄟˋ"}};

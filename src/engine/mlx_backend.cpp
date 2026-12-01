@@ -162,8 +162,8 @@ struct LayerCache {
 
 class MlxModel::Impl {
 public:
-    explicit Impl(const CorePaths& paths)
-        : Impl(paths, select_device(paths)) {}
+    explicit Impl(const CorePaths& paths, OutputRange output_range)
+        : Impl(paths, select_device(paths), output_range) {}
 
     const InferenceRuntimeInfo& runtime_info() const noexcept {
         return runtime_;
@@ -189,11 +189,13 @@ public:
         return stream_;
     }
 
-    mx::array forward(
+    OutputRange output_range() const noexcept { return output_range_; }
+
+    std::optional<mx::array> forward(
         std::span<const int> tokens,
         int position,
         std::vector<LayerCache>& cache,
-        std::size_t logits_from) const {
+        std::span<const std::size_t> rows) const {
         const int count = static_cast<int>(tokens.size());
         const mx::array indices(tokens.data(), {1, count}, mx::int32);
         auto hidden = mx::take(weights_.at("token_embd.weight"), indices, 0, stream_);
@@ -209,22 +211,23 @@ public:
                 cache[static_cast<std::size_t>(layer)]);
         }
 
-        hidden = mx::slice(
-            hidden,
-            {0, static_cast<int>(logits_from), 0},
-            {1, count, shape_.hidden},
-            stream_);
+        if (rows.empty()) return std::nullopt;
+        std::vector<int> selected;
+        selected.reserve(rows.size());
+        for (const auto row : rows) selected.push_back(static_cast<int>(row));
+        const mx::array output_indices(selected.data(), {static_cast<int>(selected.size())}, mx::int32);
+        hidden = mx::take(hidden, output_indices, 1, stream_);
         hidden = mx::fast::rms_norm(
             hidden, weights_.at("output_norm.weight"), epsilon_, stream_);
         return mx::astype(
-            mx::reshape(linear(hidden, "output.weight"),
-                {count - static_cast<int>(logits_from), shape_.vocabulary}, stream_),
+            mx::reshape(mx::matmul(hidden, mx::transpose(*output_weight_, stream_), stream_),
+                {static_cast<int>(rows.size()), static_cast<int>(output_range_.count)}, stream_),
             mx::float32,
             stream_);
     }
 
 private:
-    Impl(const CorePaths& paths, const DeviceSelection& selection)
+    Impl(const CorePaths& paths, const DeviceSelection& selection, OutputRange output_range)
         : device_(selection.device),
           stream_(mx::new_thread_unsafe_stream(device_)),
           runtime_{
@@ -240,6 +243,11 @@ private:
         weights_ = std::move(weights);
         validate_weights();
         materialize_weights();
+        output_range_ = output_range.resolve(vocabulary_size());
+        output_weight_ = mx::slice(weights_.at("output.weight"),
+            {static_cast<int>(output_range_.first), 0},
+            {static_cast<int>(output_range_.first + output_range_.count), shape_.hidden}, stream_);
+        mx::eval(*output_weight_);
         std::clog << "[CORE] MLX model ready device=" << runtime_.device.description << '\n';
     }
 
@@ -505,6 +513,8 @@ private:
     }
 
     Weights weights_;
+    OutputRange output_range_;
+    std::optional<mx::array> output_weight_;
     mx::Device device_;
     mx::Stream stream_;
     InferenceRuntimeInfo runtime_;
@@ -516,6 +526,7 @@ private:
 
 class MlxBackend::Impl {
 public:
+    std::size_t output_token_begin() const noexcept { return model_->output_range().first; }
     explicit Impl(std::shared_ptr<MlxModel> model) : model_(std::move(model)) {
         if (!model_) {
             throw std::invalid_argument("MLX backend requires a model");
@@ -556,11 +567,13 @@ public:
         return true;
     }
 
-    void decode_with_logits(
-        std::span<const int> tokens, std::size_t position, std::size_t logits_from) {
+    void decode_rows(std::span<const int> tokens, std::size_t position,
+        std::span<const std::size_t> rows) {
+        logits_.clear();
+        validate_output_rows(rows, tokens.size());
         const auto& model = *model_->impl_;
         const auto capacity = static_cast<std::size_t>(model.capacity());
-        if (tokens.empty() || logits_from >= tokens.size() || position != offset_ || position > capacity ||
+        if (tokens.empty() || position != offset_ || position > capacity ||
             tokens.size() > capacity - position) {
             throw std::invalid_argument("invalid MLX decode extent");
         }
@@ -572,8 +585,9 @@ public:
 
         auto next_cache = cache_;
         const auto next_logits = model.forward(
-            tokens, static_cast<int>(position), next_cache, logits_from);
-        std::vector<mx::array> pending{next_logits};
+            tokens, static_cast<int>(position), next_cache, rows);
+        std::vector<mx::array> pending;
+        if (next_logits) pending.push_back(*next_logits);
         pending.reserve(1 + next_cache.size() * 2);
         for (const auto& entry : next_cache) {
             pending.push_back(*entry.keys);
@@ -581,8 +595,10 @@ public:
         }
         mx::eval(pending);
 
-        const auto* data = next_logits.data<float>();
-        logits_.assign(data, data + (tokens.size() - logits_from) * model.vocabulary_size());
+        if (next_logits) {
+            const auto* data = next_logits->data<float>();
+            logits_.assign(data, data + rows.size() * model.output_range().count);
+        }
         cache_ = std::move(next_cache);
         offset_ += tokens.size();
     }
@@ -591,11 +607,11 @@ public:
         if (logits_.empty()) {
             throw std::runtime_error("MLX returned no logits");
         }
-        return std::span(logits_).last(model_->vocabulary_size());
+        return std::span(logits_).last(model_->output_range().count);
     }
 
     std::span<const float> logits_at(std::size_t row) const {
-        const auto vocabulary = model_->vocabulary_size();
+        const auto vocabulary = model_->output_range().count;
         if (row >= logits_.size() / vocabulary) {
             throw std::out_of_range("MLX logits row exceeds output");
         }
@@ -607,7 +623,8 @@ public:
         std::vector<LayerCache> scratch(
             static_cast<std::size_t>(model.layer_count()));
         const int token = model.bos_token();
-        mx::eval(model.forward(std::span(&token, 1), 0, scratch, 0));
+        const std::size_t row = 0;
+        mx::eval(*model.forward(std::span(&token, 1), 0, scratch, std::span(&row, 1)));
     }
 
 private:
@@ -617,12 +634,12 @@ private:
     std::size_t offset_ = 0;
 };
 
-MlxModel::MlxModel(std::shared_ptr<const CorePaths> paths) {
+MlxModel::MlxModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range) {
     if (!paths) {
         throw std::invalid_argument("MLX model paths are required");
     }
     const std::lock_guard lock(executor_mutex());
-    impl_ = std::make_unique<Impl>(*paths);
+    impl_ = std::make_unique<Impl>(*paths, output_range);
 }
 
 MlxModel::~MlxModel() {
@@ -637,6 +654,8 @@ const InferenceRuntimeInfo& MlxModel::runtime_info() const noexcept {
 std::size_t MlxModel::vocabulary_size() const noexcept {
     return impl_->vocabulary_size();
 }
+
+OutputRange MlxModel::output_range() const noexcept { return impl_->output_range(); }
 
 std::unique_ptr<BackendSession> MlxModel::create_session() {
     return std::make_unique<MlxBackend>(
@@ -680,14 +699,12 @@ bool MlxBackend::rewind(std::size_t position) {
     return impl_->rewind(position);
 }
 
-void MlxBackend::decode(std::span<const int> tokens, std::size_t position) {
-    decode_with_logits(tokens, position, tokens.empty() ? 0 : tokens.size() - 1);
-}
+std::size_t MlxBackend::output_token_begin() const noexcept { return impl_->output_token_begin(); }
 
-void MlxBackend::decode_with_logits(
-    std::span<const int> tokens, std::size_t position, std::size_t logits_from) {
+void MlxBackend::decode_rows(std::span<const int> tokens, std::size_t position,
+    std::span<const std::size_t> rows) {
     const std::lock_guard lock(executor_mutex());
-    impl_->decode_with_logits(tokens, position, logits_from);
+    impl_->decode_rows(tokens, position, rows);
 }
 
 std::span<const float> MlxBackend::logits() const {

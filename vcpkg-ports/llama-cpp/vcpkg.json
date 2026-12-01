@@ -1,7 +1,7 @@
 {
   "name": "llama-cpp",
   "version": "9030",
-  "port-version": 1,
+  "port-version": 2,
   "description": "LLM inference in C/C++",
   "homepage": "https://github.com/llavon-ime/llama.cpp",
   "license": "MIT",

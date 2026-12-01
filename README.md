@@ -117,7 +117,7 @@ Prompt 為 `<BOS> 前文 <BPMF_START> 組字區 <SEP_xy>`。國字使用原子 t
 英文插入、刪除或改字後，重新編碼整段 literal，國字 slot 序列不受其 token 數影響。
 國字 slot 本身也有編輯時，使用 Myers 最短編輯腳本建立 slot 映射；相同路徑固定優先刪除，
 重複音節的結果也具確定性。對區段答案長度做前綴和 `A[j]`：國字為 1，literal 為
-實際 BPE token 數。本輪驗證從區段 `s` 開始時，區段 `j` 的 logits row 精確為
+實際 BPE token 數。本輪驗證從區段 `s` 開始時，區段 `j` 的答案 token offset 精確為
 `A[j] - A[s]`。草稿中所有 literal 均由本輪區段重建，沒有沿用舊 BPE offset。
 
 KV 僅保留重新編碼後仍完全相同的 prompt token 前綴；變動之後的狀態會撤銷。
@@ -138,6 +138,22 @@ KV 僅保留重新編碼後仍完全相同的 prompt token 前綴；變動之後
 和 `ar_predictions`（逐字 AR 計算的位置數）。
 批次最後一行產生的額外預測不計入草稿接受數。加速幅度取決於草稿接受率、輸入長度與 backend，
 應以實際的 `predict_ms` 比較。
+
+## 輸出計算
+
+LM head 只投影詞表 `output_chars` 到 `output_reserved` 結束的連續區段，範圍由詞表讀取，
+不綁定測試模型尺寸。輸入 embedding 與 token ID 仍使用完整詞表；候選評分會扣除輸出起始 ID，
+對應到縮小後的 logits 欄位。llama.cpp 的量化權重直接取 row view，LoRA 使用原始權重查找 adapter
+後，再切取相同的輸出列。MLX 在載入時建立輸出權重切片。
+
+草稿驗證只要求「下一個輸出是待預測國字」的 logits 列。固定英文 BPE、手動選字與 context
+prefill 只更新所需 KV，不要求其輸出分數。例如答案 token 為 `你 | iph | one | 好`，只需要
+SEP 預測「你」及 `one` 預測「好」的列；其餘列不做輸出投影。這使用 llama.cpp 已有的
+`batch.logits` 選擇能力。後端回傳緊密排列的列，草稿驗證另保留原始答案 token offset 做 KV 回退，
+因此略過 logits 不會改變 BPE 對齊。MLX 同樣先挑選 hidden rows，再做輸出投影。
+
+公開 core API 與 service IPC 格式不變。更新核心時必須使用本專案的 llama-cpp overlay 並重新建置，
+其中鎖定的 llama.cpp fork 提供連續投影與縮小後的輸出 stride；不能搭配舊版 llama DLL。
 
 ## 建置
 
@@ -162,11 +178,13 @@ cmake --install build/<preset> --config Release
 | `IME_CORE_TEST_MODEL` | 指定 GGUF 模型，額外執行 llama.cpp 的逐行 logits、KV 回退及草稿驗證測試；有 MLX 時也會執行跨後端一致性測試 |
 
 指定模型後，也可手動執行 `ime-core-llama-backend-tests MODEL_PATH --gpu`，確認 GPU 後端的
-批次 logits 與逐字推論結果。測試會檢查不同 session 的 logits 隔離，以及 rewind 後的修正輸入；
+批次 logits 與逐字推論結果。測試會檢查不同 session 的 logits 隔離、稀疏列、KV-only prefill，
+以及 rewind 後的修正輸入與獨立重建的前綴是否一致；
 一般推論邏輯測試另使用前綴相關的假模型，要求完整候選排序與機率和逐字 AR 完全相同。
-量化 llama.cpp 後端以有效 prompt 的答案列比對完整詞表分布，total variation 上限為 1%；
+量化 llama.cpp 後端以有效 prompt 的國字答案列比對完整與縮小詞表的分布，total variation 上限為 1%；
 每個候選機率另以絕對誤差 0.025 檢查。這些界限涵蓋批次與單步 kernel 的數值差異，
 與假模型要求完全相等的槽位及 row 對齊驗證分開。
+連續投影另以相同輸入及列選擇，逐欄對照完整投影的對應區段，誤差上限為 0.0001。
 
 分詞器使用訓練端 reference Encoder 產生的固定向量驗證 bytes、合併 rank、Unicode
 切段、大小寫、emoji 與 span 長度邊界。另有 BPE token 增減、多處中間編輯、重複國字槽位、

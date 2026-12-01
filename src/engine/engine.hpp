@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <memory>
+#include <numeric>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <ime-core/core.hpp>
@@ -20,11 +22,25 @@ public:
     virtual void ready() = 0;
     virtual void clear() noexcept = 0;
     virtual bool rewind(std::size_t position) = 0;
-    virtual void decode(std::span<const int> tokens, std::size_t position) = 0;
+    void decode(std::span<const int> tokens, std::size_t position) {
+        if (tokens.empty()) throw std::invalid_argument("empty decode input");
+        const auto last = tokens.size() - 1;
+        decode_rows(tokens, position, std::span(&last, 1));
+    }
     // Retain logits for the input suffix [logits_from, tokens.size()).
     // Row zero of logits_at() corresponds to tokens[logits_from].
-    virtual void decode_with_logits(
-        std::span<const int> tokens, std::size_t position, std::size_t logits_from) = 0;
+    void decode_with_logits(
+        std::span<const int> tokens, std::size_t position, std::size_t logits_from) {
+        if (logits_from >= tokens.size()) throw std::invalid_argument("invalid logits suffix");
+        std::vector<std::size_t> rows(tokens.size() - logits_from);
+        std::iota(rows.begin(), rows.end(), logits_from);
+        decode_rows(tokens, position, rows);
+    }
+    // Strictly increasing input indices. An empty selection only updates KV.
+    // logits_at() indexes compact output rows in the order requested here.
+    virtual void decode_rows(std::span<const int> tokens, std::size_t position,
+        std::span<const std::size_t> rows) = 0;
+    virtual std::size_t output_token_begin() const noexcept { return 0; }
     // Logits are session-owned and valid until the next decode, rewind or clear.
     virtual std::span<const float> logits() const = 0;
     virtual std::span<const float> logits_at(std::size_t row) const = 0;

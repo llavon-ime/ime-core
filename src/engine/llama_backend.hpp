@@ -24,6 +24,7 @@
 
 #include "../utils/core_paths.hpp"
 #include "engine.hpp"
+#include "output_range.hpp"
 #include "vulkan_pipeline_warmup.hpp"
 
 namespace llavon::ime::core::internal {
@@ -82,7 +83,7 @@ public:
         return result;
     }
 
-    explicit LlamaModel(std::shared_ptr<const CorePaths> paths) : paths_(std::move(paths)) {
+    explicit LlamaModel(std::shared_ptr<const CorePaths> paths, OutputRange output_range = {}) : paths_(std::move(paths)) {
         if (!paths_) throw std::invalid_argument("llama model paths are required");
         initialize();
         auto params = llama_model_default_params();
@@ -119,6 +120,7 @@ public:
         if (!model_) throw std::runtime_error("Failed to load llama model");
         vocab_ = llama_model_get_vocab(model_.get());
         if (!vocab_ || llama_vocab_n_tokens(vocab_) <= 0) throw std::runtime_error("llama model has no vocabulary");
+        output_range_ = output_range.resolve(vocabulary_size());
         const auto active = offload ? selected : select_cpu();
         if (!active.device) throw std::runtime_error("Failed to identify active llama inference device");
         runtime_ = {InferenceProvider::llama_cpp, device_info(active), offload, wants_gpu && !offload};
@@ -141,6 +143,7 @@ public:
     std::size_t vocabulary_size() const noexcept override {
         return static_cast<std::size_t>(llama_vocab_n_tokens(vocab_));
     }
+    OutputRange output_range() const noexcept { return output_range_; }
     std::unique_ptr<BackendSession> create_session() override;
     int warmup_token() const noexcept {
         for (const auto token : {llama_vocab_bos(vocab_), llama_vocab_eos(vocab_), llama_vocab_nl(vocab_), llama_vocab_pad(vocab_)})
@@ -167,7 +170,8 @@ public:
         if (!warmup_) warmup_.reset(new_context(8, 1));
         const int token = warmup_token();
         llama_set_warmup(warmup_.get(), true);
-        try { decode(warmup_.get(), std::span(&token, 1), 0, 0); }
+        const std::size_t row = 0;
+        try { decode(warmup_.get(), std::span(&token, 1), 0, 0, std::span(&row, 1)); }
         catch (...) {
             llama_memory_clear(llama_get_memory(warmup_.get()), true);
             llama_set_warmup(warmup_.get(), false);
@@ -178,13 +182,12 @@ public:
     }
 
     void decode(llama_context* context, std::span<const int> tokens, std::size_t position,
-                llama_seq_id sequence, std::optional<std::size_t> logits_from = std::nullopt) const {
+                llama_seq_id sequence, std::span<const std::size_t> rows) const {
         const auto limit = static_cast<std::size_t>(llama_n_ctx_seq(context));
         if (tokens.empty() || position > limit || tokens.size() > limit - position ||
             tokens.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
             throw std::invalid_argument("invalid llama decode extent");
-        const auto first_output = logits_from.value_or(tokens.size() - 1);
-        if (first_output >= tokens.size()) throw std::invalid_argument("invalid llama logits extent");
+        validate_output_rows(rows, tokens.size());
         for (const int token : tokens)
             if (token < 0 || static_cast<std::size_t>(token) >= vocabulary_size())
                 throw std::invalid_argument("llama decode token exceeds vocabulary");
@@ -202,8 +205,9 @@ public:
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             b.token[i] = tokens[i]; b.pos[i] = static_cast<llama_pos>(position + i);
             b.n_seq_id[i] = 1; b.seq_id[i][0] = sequence;
-            b.logits[i] = static_cast<std::int8_t>(i >= first_output);
+            b.logits[i] = 0;
         }
+        for (const auto row : rows) b.logits[row] = 1;
         const int result = llama_decode(context, b);
         llama_synchronize(context);
         if (result != 0) throw std::runtime_error("llama decode failed");
@@ -220,6 +224,8 @@ private:
         else if (paths_->context_length() != 0) length = paths_->context_length();
         if (length > std::numeric_limits<std::uint32_t>::max() / sequences)
             throw std::invalid_argument("llama context length exceeds supported range");
+        params.output_start = static_cast<std::uint32_t>(output_range_.first);
+        params.output_count = static_cast<std::uint32_t>(output_range_.count);
         params.n_ctx = length * sequences;
         params.n_seq_max = sequences;
         if (batch != 0) { params.n_batch = batch; params.n_ubatch = batch; }
@@ -236,6 +242,7 @@ private:
     llama_model_ptr model_;
     const llama_vocab* vocab_ = nullptr;
     InferenceRuntimeInfo runtime_;
+    OutputRange output_range_;
     std::mutex contexts_mutex_;
     std::shared_ptr<LlamaSharedContext> prepared_context_;
     std::vector<std::weak_ptr<LlamaSharedContext>> contexts_;
@@ -346,32 +353,34 @@ public:
         });
     }
     void ready() override { model_->warm_up(); }
-    void decode(std::span<const int> tokens, std::size_t position) override {
-        decode_with_logits(tokens, position, tokens.empty() ? 0 : tokens.size() - 1);
-    }
-    void decode_with_logits(
-        std::span<const int> tokens, std::size_t position, std::size_t logits_from) override {
+    std::size_t output_token_begin() const noexcept override { return model_->output_range().first; }
+    void decode_rows(std::span<const int> tokens, std::size_t position,
+        std::span<const std::size_t> rows) override {
         logits_.clear();
+        validate_output_rows(rows, tokens.size());
         context_->with([&](llama_context* context) {
             const auto capacity = static_cast<std::size_t>(llama_n_ctx_seq(context));
-            if (tokens.empty() || logits_from >= tokens.size() || position > capacity ||
-                tokens.size() > capacity - position) throw std::invalid_argument("invalid llama decode extent");
+            if (tokens.empty() || position > capacity || tokens.size() > capacity - position)
+                throw std::invalid_argument("invalid llama decode extent");
             const auto chunk_size = static_cast<std::size_t>(llama_n_batch(context));
             if (chunk_size == 0) throw std::runtime_error("llama context has no batch capacity");
-            const auto vocabulary = model_->vocabulary_size();
-            if (tokens.size() - logits_from > logits_.max_size() / vocabulary)
+            const auto width = model_->output_range().count;
+            if (rows.size() > logits_.max_size() / width)
                 throw std::length_error("llama logits output is too large");
-            logits_.resize((tokens.size() - logits_from) * vocabulary);
-            // Long context prefills may exceed n_batch. Copy requested rows
-            // before the next chunk invalidates the backend's output buffer.
+            logits_.resize(rows.size() * width);
+            std::size_t output = 0;
+            // Copy compact rows before a subsequent chunk reuses the shared buffer.
             for (std::size_t offset = 0; offset < tokens.size();) {
                 const auto chunk = tokens.subspan(offset, std::min(chunk_size, tokens.size() - offset));
-                const auto first_output = logits_from > offset ? std::min(logits_from - offset, chunk.size() - 1) : 0;
-                model_->decode(context, chunk, position + offset, sequence_, first_output);
-                for (auto index = std::max(logits_from, offset); index < offset + chunk.size(); ++index) {
-                    const auto* values = llama_get_logits_ith(context, static_cast<std::int32_t>(index - offset));
+                std::vector<std::size_t> local_rows;
+                for (auto index = output; index < rows.size() && rows[index] < offset + chunk.size(); ++index)
+                    local_rows.push_back(rows[index] - offset);
+                model_->decode(context, chunk, position + offset, sequence_, local_rows);
+                for (const auto row : local_rows) {
+                    const auto* values = llama_get_logits_ith(context, static_cast<std::int32_t>(row));
                     if (!values) throw std::runtime_error("llama returned no logits");
-                    std::copy_n(values, vocabulary, logits_.data() + (index - logits_from) * vocabulary);
+                    std::copy_n(values, width, logits_.data() + output * width);
+                    ++output;
                 }
                 offset += chunk.size();
             }
@@ -379,10 +388,10 @@ public:
     }
     std::span<const float> logits() const override {
         if (logits_.empty()) throw std::runtime_error("llama returned no logits");
-        return std::span(logits_).last(model_->vocabulary_size());
+        return std::span(logits_).last(model_->output_range().count);
     }
     std::span<const float> logits_at(std::size_t row) const override {
-        const auto vocabulary = model_->vocabulary_size();
+        const auto vocabulary = model_->output_range().count;
         if (row >= logits_.size() / vocabulary) throw std::out_of_range("llama logits row exceeds output");
         return std::span(logits_).subspan(row * vocabulary, vocabulary);
     }
