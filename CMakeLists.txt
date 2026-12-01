@@ -178,6 +178,8 @@ if(IME_CORE_BUILD_TESTS)
             -Wnon-virtual-dtor -Woverloaded-virtual)
     endif()
     add_test(NAME ime-core-tokenizer-tests COMMAND ime-core-tokenizer-tests)
+    add_test(NAME ime-core-decoder-tests COMMAND ime-core-tokenizer-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/decoder_cases.json")
 
     add_executable(ime-core-prediction-tests tests/prediction_engine_tests.cpp)
     target_compile_features(ime-core-prediction-tests PRIVATE cxx_std_23)

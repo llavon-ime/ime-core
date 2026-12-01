@@ -77,6 +77,43 @@ bool regional_indicator(char32_t character) {
 }
 
 constexpr std::u32string_view context_boundaries = U"，。！？；：、,.!?;:\n";
+
+struct Utf8Subpart {
+    std::size_t length;
+    bool valid;
+};
+
+// Consume one scalar or one maximal invalid subpart, matching Rust's
+// str::from_utf8 / String::from_utf8_lossy error boundaries.
+Utf8Subpart next_utf8_subpart(std::string_view bytes) {
+    const auto first = static_cast<unsigned char>(bytes.front());
+    if (first < 0x80) return {1, true};
+    const std::size_t length = first >= 0xC2 && first <= 0xDF ? 2 :
+        first >= 0xE0 && first <= 0xEF ? 3 : first >= 0xF0 && first <= 0xF4 ? 4 : 0;
+    if (length == 0) return {1, false};
+    for (std::size_t index = 1; index < length; ++index) {
+        if (index == bytes.size()) return {index, false};
+        const auto byte = static_cast<unsigned char>(bytes[index]);
+        const auto minimum = index == 1 && first == 0xE0 ? 0xA0 :
+            index == 1 && first == 0xF0 ? 0x90 : 0x80;
+        const auto maximum = index == 1 && first == 0xED ? 0x9F :
+            index == 1 && first == 0xF4 ? 0x8F : 0xBF;
+        if (byte < minimum || byte > maximum) return {index, false};
+    }
+    return {length, true};
+}
+
+std::string decode_utf8_lossy(std::string_view bytes) {
+    std::string valid;
+    valid.reserve(bytes.size());
+    while (!bytes.empty()) {
+        const auto unit = next_utf8_subpart(bytes);
+        if (unit.valid) valid.append(bytes.substr(0, unit.length));
+        else utf8::append(U'\uFFFD', valid);
+        bytes.remove_prefix(unit.length);
+    }
+    return valid;
+}
 } // namespace
 
 std::uint64_t Tokenizer::pair_key(int left, int right) noexcept {
@@ -264,9 +301,7 @@ std::u16string Tokenizer::decode(std::span<const int> tokens) const {
             throw std::invalid_argument("decode requires text tokens");
         else bytes += token_bytes_[static_cast<std::size_t>(token)];
     }
-    std::string valid;
-    utf8::replace_invalid(bytes.begin(), bytes.end(), std::back_inserter(valid));
-    return utf8::utf8to16(valid);
+    return utf8::utf8to16(decode_utf8_lossy(bytes));
 }
 
 std::vector<int> Tokenizer::tokenize_context(const std::u16string& text) const {

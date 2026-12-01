@@ -174,6 +174,18 @@ cmake --install build/<preset> --config Release
 `tools/generate_unicode_segmentation.ps1` 與 `tools/generate_tokenizer_fixtures.ps1`
 提供重新產生分類表與測試向量的方式。
 
+需要對照目前的訓練原始碼時，在已載入 Rust/MSVC 的終端執行
+`tools/check_tokenizer_training.ps1`，傳入 `-TrainingDirectory`、訓練端原始詞表
+`-Model`、暫存輸出目錄 `-OutputDirectory` 及測試執行檔 `-TokenizerTests`。
+工具將目前的 `model.rs`、`segment.rs` 及 IME 樣本函式複製到暫存目錄，離線編譯 reference，
+記錄來源 SHA-256，再對照所有字元、可還原文字的 merge、混合文字、全部兩 byte 組合、
+UTF-8 邊界與完整 `Vocab::sample`／`context_start` 樣本。訓練目錄不會被修改。
+一般 CMake 測試不需要 Rust；非法 bytes 的最小回歸案例保留於 `tests/data/decoder_cases.json`。
+
+對照範圍為提供詞表的確定性推論編碼，等同訓練端 `Encoder::encode` 或 dropout 為 0。
+推論端另有讀音記法轉換、輸出候選區段限制及固定 IME 控制 token 要求；沒有移植訓練用
+BPE-dropout 或通用詞表編輯功能。Decoder 對不完整或非法 bytes 採與 Rust 相同的替換邊界。
+
 ### 延遲檢查工具
 
 ```text

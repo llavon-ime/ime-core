@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <format>
 #include <iostream>
-#include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,10 +25,25 @@ void require(bool value, const char* message) {
 }
 
 struct Case { std::string text; std::vector<int> ids; std::string decoded; };
-struct Cases { std::string generator; std::vector<Case> cases; };
+struct DecodeCase { std::vector<int> ids; std::optional<std::string> decoded; };
+struct ReferenceEntry { std::optional<std::string> reading; std::optional<std::string> literal; };
+struct PromptCase {
+    std::string context;
+    std::vector<ReferenceEntry> padding;
+    unsigned boundary;
+    std::vector<int> ids;
+    std::string answer;
+    std::vector<int> answer_ids;
+};
+struct Cases {
+    std::string generator;
+    std::vector<Case> cases;
+    std::optional<std::vector<DecodeCase>> decode_cases;
+    std::optional<std::vector<PromptCase>> prompt_cases;
+};
 
-void test_encoding(const Tokenizer& tokenizer) {
-    const auto cases = rfl::json::load<Cases>(IME_CORE_TEST_CASES).value();
+void test_encoding(const Tokenizer& tokenizer, const std::filesystem::path& fixtures) {
+    const auto cases = rfl::json::load<Cases>(fixtures.string()).value();
     for (const auto& item : cases.cases) {
         const auto encoded = tokenizer.encode_literal(utf8::utf8to16(item.text));
         require(encoded == item.ids, "encoding differs from the training reference");
@@ -35,6 +52,42 @@ void test_encoding(const Tokenizer& tokenizer) {
         require(std::ranges::all_of(encoded, [](int id) { return id >= 32; }),
             "text encoding produced a control or reserved token");
     }
+    if (cases.decode_cases) for (const auto& item : *cases.decode_cases) {
+        std::optional<std::string> decoded;
+        try { decoded = utf8::utf16to8(tokenizer.decode(item.ids)); }
+        catch (const std::invalid_argument&) {}
+        catch (const std::out_of_range&) {}
+        if (decoded != item.decoded) throw std::runtime_error(std::format(
+            "decoding differs from training: {} tokens, first={}", item.ids.size(),
+            item.ids.empty() ? -1 : item.ids.front()));
+    }
+    if (cases.prompt_cases) for (const auto& item : *cases.prompt_cases) {
+        std::vector<Entry> padding;
+        for (const auto& entry : item.padding) {
+            require(entry.literal.has_value() != entry.reading.has_value(), "invalid reference composition entry");
+            if (entry.reading) padding.push_back({false, 0, utf8::utf8to16(*entry.reading)});
+            else {
+                const auto text = utf8::utf8to32(*entry.literal);
+                require(text.size() == 1, "reference literal must be one source scalar");
+                padding.push_back({true, text.front(), {}});
+            }
+        }
+        require(tokenizer.tokenize(utf8::utf8to16(item.context), padding, static_cast<WordBoundary>(item.boundary)) == item.ids,
+            "prompt differs from training Vocab::sample / context_start");
+        const auto answer = utf8::utf8to32(item.answer);
+        require(answer.size() == padding.size(), "invalid reference answer length");
+        std::vector<int> projected_answer;
+        for (const auto& unit : tokenizer.encode_composition(padding).units) {
+            if (unit.is_reading) projected_answer.push_back(tokenizer.map_char(answer[unit.source_begin]));
+            else projected_answer.insert(projected_answer.end(), unit.tokens.begin(), unit.tokens.end());
+        }
+        projected_answer.push_back(tokenizer.eos_token_id());
+        require(projected_answer == item.answer_ids,
+            "forced literal / atomic answer projection differs from training");
+    }
+    std::cout << "[reference] encode=" << cases.cases.size()
+        << " decode=" << (cases.decode_cases ? cases.decode_cases->size() : 0)
+        << " prompt=" << (cases.prompt_cases ? cases.prompt_cases->size() : 0) << '\n';
     require(tokenizer.encode_literal(u"").empty(), "empty text produced tokens");
     require(tokenizer.tokens_fit_vocabulary(32768) && !tokenizer.tokens_fit_vocabulary(18548),
         "incompatible vocabulary was accepted");
@@ -123,10 +176,11 @@ void test_slot_alignment() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc > 2) throw std::invalid_argument("usage: ime-core-tokenizer-tests [REFERENCE_CASES.json]");
         const Tokenizer tokenizer(IME_CORE_TEST_TABLES_DIR);
-        test_encoding(tokenizer);
+        test_encoding(tokenizer, argc == 2 ? std::filesystem::path(argv[1]) : std::filesystem::path(IME_CORE_TEST_CASES));
         test_context(tokenizer);
         test_composition(tokenizer);
         test_slot_alignment();
