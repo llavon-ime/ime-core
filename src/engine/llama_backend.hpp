@@ -356,6 +356,9 @@ public:
         });
     }
     void ready() override { model_->warm_up(); }
+    std::size_t context_capacity() const noexcept override {
+        return static_cast<std::size_t>(llama_n_ctx_seq(context_->get()));
+    }
     std::size_t output_token_begin() const noexcept override { return model_->output_range().first; }
     void decode_rows(std::span<const int> tokens, std::size_t position,
         std::span<const std::size_t> rows) override {

@@ -530,6 +530,9 @@ private:
 class MlxBackend::Impl {
 public:
     std::size_t output_token_begin() const noexcept { return model_->output_range().first; }
+    std::size_t context_capacity() const noexcept {
+        return static_cast<std::size_t>(model_->impl_->capacity());
+    }
     explicit Impl(std::shared_ptr<MlxModel> model) : model_(std::move(model)) {
         if (!model_) {
             throw std::invalid_argument("MLX backend requires a model");
@@ -704,6 +707,7 @@ bool MlxBackend::rewind(std::size_t position) {
 }
 
 std::size_t MlxBackend::output_token_begin() const noexcept { return impl_->output_token_begin(); }
+std::size_t MlxBackend::context_capacity() const noexcept { return impl_->context_capacity(); }
 
 void MlxBackend::decode_rows(std::span<const int> tokens, std::size_t position,
     std::span<const std::size_t> rows) {

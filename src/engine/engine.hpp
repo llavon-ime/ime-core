@@ -22,6 +22,8 @@ public:
     virtual void ready() = 0;
     virtual void clear() noexcept = 0;
     virtual bool rewind(std::size_t position) = 0;
+    // Maximum number of input tokens in this session's sequence.
+    virtual std::size_t context_capacity() const noexcept = 0;
     void decode(std::span<const int> tokens, std::size_t position) {
         if (tokens.empty()) throw std::invalid_argument("empty decode input");
         const auto last = tokens.size() - 1;

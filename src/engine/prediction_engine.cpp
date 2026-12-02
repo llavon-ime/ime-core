@@ -47,8 +47,7 @@ void PredictionEngine::ready() {
 void PredictionEngine::prefill(const std::u16string& context) {
     const auto start = Clock::now();
     const auto context_tokens = tokenizer_->tokenize_context(context);
-    window_ = context_tokens;
-    const auto prompt = window_prompt();
+    const auto prompt = window_prompt(context_tokens);
     if (prompt.size() <= cached_.size() &&
         std::equal(prompt.begin(), prompt.end(), cached_.begin())) {
         return;
@@ -73,17 +72,9 @@ std::vector<PredictResult> PredictionEngine::predict(
     WordBoundary boundary) {
     const auto start = Clock::now();
     const auto context_tokens = tokenizer_->tokenize_context(context);
-    window_ = context_tokens;
-    auto prompt = window_prompt();
     const auto composition = tokenizer_->encode_composition(padding);
-    Tokenizer::append_composition(prompt, composition, boundary);
-    logger_->log(
-        LogInformation::context,
-        [tokenizer = tokenizer_, context, prompt] {
-            const auto captured = utf8::utf16to8(context);
-            return std::to_string(captured.size()) + '\n' + captured +
-                utf8::utf16to8(tokenizer->detokenize_context(prompt));
-        });
+    std::vector<int> composition_prompt;
+    Tokenizer::append_composition(composition_prompt, composition, boundary);
 
     struct Prepared {
         std::vector<int> tokens;
@@ -125,6 +116,17 @@ std::vector<PredictResult> PredictionEngine::predict(
         draft_slots_.clear();
         return results;
     }
+
+    // Both AR decoding and draft verification feed the answer prefix before
+    // the last prediction. Reserve it even when no reusable draft exists yet.
+    const auto prompt = window_prompt(context_tokens, composition_prompt, answer_offsets[last_prediction]);
+    logger_->log(
+        LogInformation::context,
+        [tokenizer = tokenizer_, context, prompt] {
+            const auto captured = utf8::utf16to8(context);
+            return std::to_string(captured.size()) + '\n' + captured +
+                utf8::utf16to8(tokenizer->detokenize_context(prompt));
+        });
 
     struct Speculation {
         std::vector<int> tokens;
@@ -249,9 +251,19 @@ std::vector<PredictResult> PredictionEngine::predict(
     return results;
 }
 
-std::vector<int> PredictionEngine::window_prompt() const {
+std::vector<int> PredictionEngine::window_prompt(std::span<const int> context,
+    std::span<const int> suffix, std::size_t answer_tokens) {
+    const auto capacity = backend_->context_capacity();
+    if (capacity == 0 || suffix.size() > capacity - 1 ||
+        answer_tokens > capacity - 1 - suffix.size()) {
+        throw std::length_error("prompt and answer exceed model context capacity");
+    }
+    const auto budget = capacity - 1 - suffix.size() - answer_tokens;
+    const auto kept = context.last(std::min(context.size(), budget));
+    window_.assign(kept.begin(), kept.end());
     std::vector<int> prompt{tokenizer_->bos_token_id()};
     prompt.insert(prompt.end(), window_.begin(), window_.end());
+    prompt.insert(prompt.end(), suffix.begin(), suffix.end());
     return prompt;
 }
 

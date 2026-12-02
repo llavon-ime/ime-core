@@ -56,10 +56,10 @@ void run(const std::filesystem::path& model_path, bool gpu) {
     const auto logger = std::make_shared<QuietLogger>();
     PredictionEngine engine(restricted->create_session(), tokenizer, family, logger);
     using Entry = llavon::ime::core::internal::PaddingEntry;
-    const auto compare = [&](const std::vector<Entry>& entries) {
+    const auto compare = [&](const std::vector<Entry>& entries, const std::u16string& context = u"") {
         PredictionEngine reference(model->create_session(), tokenizer, family, logger);
-        const auto expected = reference.predict(u"", entries);
-        const auto actual = engine.predict(u"", entries);
+        const auto expected = reference.predict(context, entries);
+        const auto actual = engine.predict(context, entries);
         for (std::size_t index = 0; index < actual.size(); ++index) {
             if (actual[index].candidates.size() != expected[index].candidates.size())
                 throw std::runtime_error("speculation changed candidate mask");
@@ -85,6 +85,12 @@ void run(const std::filesystem::path& model_path, bool gpu) {
         compare(padding);
         compare(padding);
     }
+    // Exercise the real per-sequence capacity in the shared llama context,
+    // including prefill followed by a smaller prediction context budget.
+    const std::u16string long_context(700, u'前');
+    engine.prefill(long_context);
+    compare(padding, long_context);
+    compare(padding, long_context);
 }
 } // namespace
 

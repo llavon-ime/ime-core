@@ -41,6 +41,7 @@ public:
     void ready() override;
     void clear() noexcept override;
     bool rewind(std::size_t position) override;
+    std::size_t context_capacity() const noexcept override;
     void decode_rows(std::span<const int> tokens, std::size_t position,
         std::span<const std::size_t> rows) override;
     std::size_t output_token_begin() const noexcept override;

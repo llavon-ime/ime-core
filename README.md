@@ -42,6 +42,9 @@ auto predictions = session->predict(context, padding);
   `prefill()` 只處理前文：選定前文窗口並寫入 KV cache，讓後續同一段前文的 `predict()`
   只需處理組字區。前文最多保留 1024 個 Unicode scalar；超過時，從最後 1024 字的
   起點附近第一個標點之後開始，沒有標點則保留最後 1024 字。換行照原文編碼。
+  推論時還會依 session 的實際 token 容量，為 BOS、組字 prompt 與答案解碼預留空間，
+  只保留能容納的最近前文 token。若組字 prompt 與必要答案已超過容量，會在解碼前拋出
+  `std::length_error`。
 - **`PaddingEntry`**：表示一個待預測的位置，內含該位置的注音；若使用者已手動選字，
   則設定 `chosen` 與 `chosen_char`。英文、數字、符號也以 `chosen` 傳入原始字元；
   核心會把連續 literal 整段做 BPE 編碼。顯示與提交仍由呼叫端保留原始大小寫。

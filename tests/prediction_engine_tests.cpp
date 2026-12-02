@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -39,6 +40,7 @@ struct FakeModel final : BackendModel {
     int warmups = 0;
     bool fail_decode = false;
     bool reject_rewind = false;
+    std::size_t capacity = std::numeric_limits<std::size_t>::max();
     std::function<void(std::span<const int>, std::span<float>)> score;
     InferenceRuntimeInfo runtime;
     const InferenceRuntimeInfo& runtime_info() const noexcept override { return runtime; }
@@ -54,6 +56,7 @@ public:
         hao_ = static_cast<std::size_t>(tokenizer.map_char(U'好'));
     }
     void ready() override { ++model_->warmups; }
+    std::size_t context_capacity() const noexcept override { return model_->capacity; }
     void clear() noexcept override { ++model_->clears; prefix_.clear(); values_.clear(); }
     bool rewind(std::size_t position) override {
         model_->rewinds.push_back(position);
@@ -67,6 +70,8 @@ public:
         std::span<const std::size_t> rows) override {
         if (position != prefix_.size()) throw std::logic_error("incorrect cache position");
         if (tokens.empty()) throw std::invalid_argument("invalid logits extent");
+        if (position > context_capacity() || tokens.size() > context_capacity() - position)
+            throw std::invalid_argument("fake backend context capacity exceeded");
         validate_output_rows(rows, tokens.size());
         model_->calls.push_back({position, {tokens.begin(), tokens.end()},
             rows.empty() ? tokens.size() : rows.front(), {rows.begin(), rows.end()}});
@@ -127,6 +132,7 @@ struct PredictionFixture {
         const std::u16string& context, const std::vector<TestPaddingEntry>& padding, WordBoundary boundary = WordBoundary::right) const {
         const auto reference_model = std::make_shared<FakeModel>();
         reference_model->score = model->score;
+        reference_model->capacity = model->capacity;
         // A fresh engine has no draft and follows the ordinary AR path.
         PredictionEngine reference_engine(reference_model->create_session(), tokenizer, family, logger);
         return reference_engine.predict(context, padding, boundary);
@@ -479,6 +485,79 @@ void test_sparse_output_rows() {
         require(call.rows.back() == call.tokens.size() - 1, "final Chinese prediction row was omitted");
     }
 }
+
+void test_context_capacity() {
+    const auto padding = mixed_padding(u"iphone", u"\U0010ffff\U0010ffff", true);
+    const std::vector<std::u16string> contexts{
+        std::u16string(900, u'前') + u"最近的前文",
+        // Each scalar falls back to several byte tokens, despite the short text.
+        utf8::utf8to16(utf8::utf32to8(std::u32string(200, U'\U0010ffff')))};
+    for (const auto& context : contexts) {
+        for (const std::size_t extra : {0U, 9U, 512U}) {
+            RejectionFixture fixture;
+            const auto composition = fixture.tokenizer->encode_composition(padding);
+            const auto empty_prompt = fixture.tokenizer->tokenize(u"", padding);
+            // All readings in this request have candidates. The last reading
+            // and trailing literals are never fed as answer inputs.
+            std::size_t answer_tokens = 0;
+            std::size_t last_prediction_offset = 0;
+            for (const auto& unit : composition.units) {
+                if (unit.is_reading) last_prediction_offset = answer_tokens;
+                answer_tokens += unit.tokens.size();
+            }
+            const auto required = empty_prompt.size() + last_prediction_offset;
+            fixture.model->capacity = extra == 512 ? 512 : required + extra;
+            const auto encoded = fixture.tokenizer->tokenize_context(context);
+            const auto budget = fixture.model->capacity - required;
+            require(encoded.size() > budget, "capacity regression did not require truncation");
+            const auto kept = std::span(encoded).last(budget);
+            std::vector<int> expected_prompt{Tokenizer::bos_token_id()};
+            expected_prompt.insert(expected_prompt.end(), kept.begin(), kept.end());
+            expected_prompt.insert(expected_prompt.end(), empty_prompt.begin() + 1, empty_prompt.end());
+
+            require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+            const auto& first = fixture.model->calls.front();
+            require(first.position == 0 && first.tokens.size() >= expected_prompt.size() &&
+                std::equal(expected_prompt.begin(), expected_prompt.end(), first.tokens.begin()),
+                "prediction did not retain the newest context tokens within its budget");
+            require(fixture.model->calls.back().position + fixture.model->calls.back().tokens.size() ==
+                fixture.model->capacity, "answer reservation did not exactly fill the available capacity");
+
+            // Repeat with an accepted draft, then reject several drafted slots
+            // and rebuild after a backend refuses the partial rewind.
+            require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+            fixture.flips = {0, 2};
+            fixture.model->reject_rewind = true;
+            require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+            fixture.model->reject_rewind = false;
+            fixture.engine.prefill(context);
+            require_equal(fixture.engine.predict(context, padding), fixture.reference(context, padding));
+        }
+    }
+
+    PredictionFixture fixture;
+    fixture.model->capacity = 512;
+    const std::u16string context(900, u'前');
+    fixture.engine.prefill(context);
+    const auto encoded = fixture.tokenizer->tokenize_context(context);
+    std::vector<int> expected{Tokenizer::bos_token_id()};
+    const auto kept = std::span(encoded).last(511);
+    expected.insert(expected.end(), kept.begin(), kept.end());
+    require(fixture.model->calls.front().tokens == expected,
+        "prefill did not reserve BOS and retain the newest context tokens");
+    const auto before = fixture.model->calls.size();
+    fixture.engine.prefill(context);
+    require(fixture.model->calls.size() == before, "bounded prefill lost cache reuse");
+
+    const std::vector<TestPaddingEntry> oversized(256, {false, 0, u"ㄋㄧˇ"});
+    bool rejected = false;
+    try { (void)fixture.engine.predict(context, oversized); }
+    catch (const std::length_error&) { rejected = true; }
+    require(rejected && fixture.model->calls.size() == before,
+        "oversized composition reached the backend");
+    const std::vector<TestPaddingEntry> singleton{{false, 0, u"ㄋㄧˇ"}};
+    require_equal(fixture.engine.predict(context, singleton), fixture.reference(context, singleton));
+}
 } // namespace
 
 int main() {
@@ -487,6 +566,7 @@ int main() {
         test_window();
         test_literal_edit_alignment();
         test_sparse_output_rows();
+        test_context_capacity();
         test_speculative_acceptance();
         test_draft_realignment();
         test_speculative_rejection(false);

@@ -40,7 +40,8 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    std::vector<int> window_prompt() const;
+    std::vector<int> window_prompt(std::span<const int> context,
+        std::span<const int> suffix = {}, std::size_t answer_tokens = 0);
     void reset() noexcept;
     std::vector<int> aligned_draft(std::span<const int> slots) const;
     void align_cache(const std::vector<int>& prompt, std::span<const int> draft = {},
