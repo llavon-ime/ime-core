@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,6 +12,17 @@
 namespace llavon::ime::core {
 
 class Logger;
+
+class ModelVocabularyMismatch final : public std::runtime_error {
+public:
+    ModelVocabularyMismatch(std::size_t model_tokens, std::size_t tokenizer_tokens);
+    std::size_t model_tokens() const noexcept { return model_tokens_; }
+    std::size_t tokenizer_tokens() const noexcept { return tokenizer_tokens_; }
+
+private:
+    std::size_t model_tokens_;
+    std::size_t tokenizer_tokens_;
+};
 
 enum class InferenceProvider : std::uint8_t {
     llama_cpp,
@@ -80,6 +93,13 @@ struct PaddingEntry {
     std::u16string bopomofo;
 };
 
+enum class WordBoundary : std::uint8_t {
+    unrestricted = 0,
+    right = 1,
+    left = 2,
+    both = 3,
+};
+
 struct Prediction {
     std::vector<std::pair<char32_t, float>> candidates;
 };
@@ -98,7 +118,8 @@ public:
     void prefill(const std::u16string& context);
     std::vector<Prediction> predict(
         const std::u16string& context,
-        const std::vector<PaddingEntry>& padding);
+        const std::vector<PaddingEntry>& padding,
+        WordBoundary boundary = WordBoundary::right);
 
 private:
     class Impl;

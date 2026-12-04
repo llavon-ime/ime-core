@@ -1,23 +1,17 @@
 #pragma once
 
-#include <utf8/cpp20.h>
+#include "../utils/core_paths.hpp"
+#include "output_range.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <rfl/json.hpp>
-#include <ranges>
+#include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
-#include <variant>
 #include <vector>
-
-#include "../utils/core_paths.hpp"
 
 namespace llavon::ime::core::internal {
 
@@ -25,180 +19,73 @@ struct PaddingEntry {
     bool is_chosen;
     char32_t chosen_char = 0;
     std::u16string bpmf;
-
     bool operator==(const PaddingEntry&) const = default;
 };
 
-class Tokenizer {
-    std::unordered_map<std::string, int> char_table;
-    std::unordered_map<std::string, int> latin_table;
-    std::unordered_map<std::string, int> special_table;
-    std::unordered_map<std::string, int> bpmf_table;
-    std::unordered_map<int, std::string> inverse_table;
-    std::unordered_set<int> boundary_tokens;
-
-    template <typename Table>
-    void add_inverse_tokens(const Table& table) {
-        for (const auto& [text, token] : table) {
-            const auto [existing, inserted] = inverse_table.emplace(token, text);
-            if (!inserted && existing->second != text) {
-                throw std::logic_error("duplicate token id in tokenizer tables");
-            }
-        }
-    }
-
-public:
-    explicit Tokenizer(const std::filesystem::path& tables_dir) {
-        const auto tokens = tables_dir / "tokens";
-        char_table =
-            rfl::json::load<std::unordered_map<std::string, int>>((tokens / "chars.json").string()).value();
-        latin_table =
-            rfl::json::load<std::unordered_map<std::string, int>>((tokens / "latin.json").string()).value();
-        special_table =
-            rfl::json::load<std::unordered_map<std::string, int>>((tokens / "special_tokens.json").string())
-                .value();
-        bpmf_table =
-            rfl::json::load<std::unordered_map<std::string, int>>((tokens / "bpmf.json").string()).value();
-
-        add_inverse_tokens(char_table);
-        add_inverse_tokens(latin_table);
-        add_inverse_tokens(special_table);
-        add_inverse_tokens(bpmf_table);
-
-        boundary_tokens.insert(special_table.at("<SP>"));
-        for (const auto c : std::u32string_view(U"，。、；：！？「」『』（）《》,.;:!?()")) {
-            if (const auto token = map_char(c); token >= 0) boundary_tokens.insert(token);
-        }
-    }
-
-    explicit Tokenizer(const CorePaths& paths) : Tokenizer(paths.tables_dir()) {}
-
-    int pad_token_id() const { return special_table.at("<PAD>"); }
-    int unknown_token_id() const { return special_table.at("<UNK>"); }
-
-    bool tokens_fit_vocabulary(std::int64_t vocabulary_size) const {
-        if (vocabulary_size <= 0) return false;
-        const auto fits = [vocabulary_size](const auto& table) {
-            return std::ranges::all_of(table | std::views::values,
-                [vocabulary_size](int id) { return id >= 0 && id < vocabulary_size; });
-        };
-        return fits(char_table) && fits(latin_table) &&
-               fits(special_table) && fits(bpmf_table);
-    }
-
-    static bool is_alpha(char32_t c) { return (c >= U'a' && c <= U'z') || (c >= U'A' && c <= U'Z'); }
-    static bool is_digit(char32_t c) { return (c >= U'0' && c <= U'9'); }
-    static bool is_latin_char(char32_t c) { return is_alpha(c) || is_digit(c) || c == U'-' || c == U'_' || c == U'+'; }
-    static char to_lower(char32_t c) { return static_cast<char>((c >= U'A' && c <= U'Z') ? c ^ 0x20 : c); }
-
-    static void remove_leading_unknown_context_tokens(std::vector<int>& context_tokens, int unknown_token) {
-        size_t first_kept = 0;
-        while (first_kept < context_tokens.size() && context_tokens[first_kept] == unknown_token) first_kept++;
-        if (first_kept == 0) return;
-
-        context_tokens.erase(context_tokens.begin(), context_tokens.begin() + static_cast<std::ptrdiff_t>(first_kept));
-    }
-
-    int map_char(char32_t c) const {
-        std::string s;
-        utf8::append(c, s);
-        if (char_table.contains(s)) return char_table.at(s);
-        return -1;
-    }
-
-    int bos_token_id() const { return special_table.at("<BOS>"); }
-
-    bool is_boundary(int token) const { return boundary_tokens.contains(token); }
-
-    std::vector<int> tokenize(const std::u16string& context16,
-                              const std::vector<PaddingEntry>& padding) const {
-        std::vector<int> res{bos_token_id()};
-        const auto context = tokenize_context(context16);
-        res.insert(res.end(), context.begin(), context.end());
-        append_padding(res, padding);
-        return res;
-    }
-
-    std::vector<int> tokenize_context(const std::u16string& context16) const {
-        std::vector<int> context_tokens;
-        std::string context8 = utf8::utf16to8(context16);
-        std::u32string context = utf8::utf8to32(context8);
-        for (size_t i = 0; i < context.size(); i++) {
-            std::string s;
-            utf8::append(context[i], s);
-            if (context[i] == U' ' || context[i] == U'\n') {
-                context_tokens.push_back(special_table.at("<SP>"));
-            } else if (char_table.contains(s)) {
-                context_tokens.push_back(char_table.at(s));
-            } else if (is_latin_char(context[i])) {
-                std::string str;
-                for (; i < context.size(); i++) {
-                    if (is_latin_char(context[i])) {
-                        str.push_back(to_lower(context[i]));
-                    } else {
-                        i--;
-                        break;
-                    }
-                }
-                if (latin_table.contains(str)) {
-                    context_tokens.push_back(latin_table.at(str));
-                } else {
-                    context_tokens.push_back(special_table.at("<LATIN>"));
-                }
-            } else {
-                context_tokens.push_back(special_table.at("<UNK>"));
-            }
-        }
-        remove_leading_unknown_context_tokens(context_tokens, special_table.at("<UNK>"));
-        return context_tokens;
-    }
-
-    void append_padding(std::vector<int>& res, const std::vector<PaddingEntry>& padding) const {
-        for (auto& entry : padding) {
-            if (entry.is_chosen) {
-                std::string s;
-                utf8::append(entry.chosen_char, s);
-                if (char_table.contains(s)) {
-                    res.push_back(char_table.at(s));
-                } else {
-                    res.push_back(special_table.at("<UNK>"));
-                }
-            } else {
-                std::string s8 = "<" + utf8::utf16to8(entry.bpmf) + ">";
-                if (s8 == "<ㄋㄜ >") s8 = "<ㄋㄜ˙>";
-                if (s8 == "<ㄌㄜ >") s8 = "<ㄌㄜ˙>";
-                // Alias only the model token; retain the original reading for
-                // candidate lookup so first-tone ㄟ still produces ㄟ, not 欸.
-                if (s8 == "<ㄟ >") s8 = "<ㄟˋ>";
-                if (!bpmf_table.contains(s8)) {
-                    throw std::logic_error("invalid bpmf: " + s8);
-                }
-                res.push_back(bpmf_table.at(s8));
-            }
-        }
-        res.push_back(special_table.at("<SEP>"));
-    }
-
-    std::u16string detokenize_context(std::span<const int> tokens,
-                                      std::size_t padding_count) const {
-        // tokenize() emits BOS, context, padding, SEP in that order. Decode
-        // only the context range so the result is directly comparable with
-        // the text acquired from TSF.
-        if (tokens.size() < padding_count + 2) return {};
-
-        const auto first = tokens.begin() + 1;
-        const auto last = tokens.end() - static_cast<std::ptrdiff_t>(padding_count) - 1;
-        std::string text;
-        for (auto token = first; token != last; ++token) {
-            if (*token == special_table.at("<SP>")) {
-                text.push_back(' ');
-                continue;
-            }
-            const auto found = inverse_table.find(*token);
-            if (found != inverse_table.end()) text += found->second;
-        }
-        return utf8::utf8to16(text);
-    }
+struct CompositionUnit {
+    std::size_t source_begin;
+    std::size_t source_end;
+    bool is_reading;
+    // Readings and selected atomic characters occupy one stable slot. Literal
+    // runs have no slot; their variable-length token sequence is always rebuilt.
+    std::optional<std::size_t> slot;
+    std::vector<int> tokens;
 };
 
-}  // namespace llavon::ime::core::internal
+struct CompositionPlan {
+    std::vector<CompositionUnit> units;
+    std::vector<int> slot_tokens;
+};
+
+// Immutable after construction; shared by all inference sessions.
+class Tokenizer final {
+public:
+    explicit Tokenizer(const std::filesystem::path& tables_directory);
+    explicit Tokenizer(const CorePaths& paths) : Tokenizer(paths.tables_dir()) {}
+
+    // Encode complete literal runs: BPE tokens can span multiple characters.
+    std::vector<int> encode_literal(const std::u16string& text) const;
+    std::u16string decode(std::span<const int> tokens) const;
+    std::vector<int> tokenize_context(const std::u16string& text) const;
+    std::vector<int> tokenize(const std::u16string& context,
+        const std::vector<PaddingEntry>& padding,
+        WordBoundary boundary = WordBoundary::right) const;
+    void append_padding(std::vector<int>& tokens, const std::vector<PaddingEntry>& padding,
+        WordBoundary boundary = WordBoundary::right) const;
+    CompositionPlan encode_composition(const std::vector<PaddingEntry>& padding) const;
+    static void append_composition(std::vector<int>& tokens, const CompositionPlan& plan,
+        WordBoundary boundary);
+    std::u16string detokenize_context(std::span<const int> prompt) const;
+
+    // Only characters in the output sections may be candidate outputs.
+    int map_char(char32_t character) const;
+    OutputRange output_range() const noexcept { return output_range_; }
+    std::size_t vocabulary_size() const noexcept { return token_bytes_.size(); }
+    int syllable_token(std::u16string_view reading) const;
+    bool tokens_fit_vocabulary(std::int64_t size) const noexcept;
+    static constexpr int pad_token_id() noexcept { return 0; }
+    static constexpr int bos_token_id() noexcept { return 1; }
+    static constexpr int eos_token_id() noexcept { return 2; }
+    static constexpr int unknown_token_id() noexcept { return 3; }
+    static constexpr int composition_token_id() noexcept { return 11; }
+
+private:
+    struct Merge { std::size_t rank; int token; };
+    static std::uint64_t pair_key(int left, int right) noexcept;
+    void encode_bytes(std::string_view bytes, std::vector<int>& output) const;
+    void encode_span(std::u32string_view span, std::vector<int>& output) const;
+
+    std::unordered_map<char32_t, int> characters_;
+    std::unordered_map<char32_t, int> output_characters_;
+    std::unordered_map<std::u16string, int> syllables_;
+    std::unordered_map<std::uint64_t, Merge> merges_;
+    std::vector<std::string> token_bytes_;
+    std::vector<bool> text_tokens_;
+    OutputRange output_range_;
+    int byte_base_ = 0;
+    std::size_t max_span_chars_ = 0;
+    bool split_digits_ = true;
+    bool lowercase_ascii_ = true;
+};
+
+} // namespace llavon::ime::core::internal

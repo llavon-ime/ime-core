@@ -11,11 +11,26 @@ cannot be compiled, instead of leaving shaders out and failing at link time.
 The overlay uses that source directly without a local ggml patch.
 
 The `llama-cpp` overlay pins the organization's `llavon-ime/llama.cpp` fork at
-`8bc5e47a6e8f69f71d781e985f0327e00e0ff881`, on
+`b6a78f93a7c265658eecaad08cde728cc585f91d`, on
 `feature/vulkan-pipeline-preparation`. It is based on upstream b9030 and includes
-both the graph-construction bridge and the vcpkg packaging adjustments. Neither
-overlay applies source patches. Update these two dependency overlays together:
+the graph-construction bridge, vcpkg packaging adjustments, and contiguous output
+projection. Both overlays consume their forks directly without source patches.
+Update these two dependency overlays together:
 the bridge uses the new ggml scheduler preparation API.
+
+The fork adds an opt-in contiguous Llama output head. Context
+parameters select the first global token ID and output width; input embeddings
+and vocabulary IDs stay intact. Weight views are taken before multiplication,
+including the matching LoRA B rows while retaining original adapter lookup.
+Output allocation, transfer, indexing, and reordering all use the selected width.
+Default contexts keep the full vocabulary and existing sampling behavior.
+Restricted contexts require custom sampling; ordinary samplers, encoder,
+embedding, and optimizer modes are rejected. Rebuild callers with the matching
+header and library because the context parameter structure has changed.
+
+Sparse logits use the existing `llama_batch.logits` flags and require no new
+llama API. The core selects rows predicting readings, omits fixed literal and
+selected-character outputs, and permits KV-only batches with no logits.
 
 The Vulkan backend exposes optional registry functions that configure and save
 a persistent pipeline cache. Caching is cross-platform but opt-in: a host must

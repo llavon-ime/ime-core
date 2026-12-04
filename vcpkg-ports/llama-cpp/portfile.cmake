@@ -1,8 +1,8 @@
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO llavon-ime/llama.cpp
-    REF 8bc5e47a6e8f69f71d781e985f0327e00e0ff881
-    SHA512 bc87577e905943d7213c65d7e343fb9ce74ba1d66bf87e2338cb80b79a92989f71815753df00c9ac5f8ef9e01a5b133b5a259287fe8e494447630581528ef0e0
+    REF b6a78f93a7c265658eecaad08cde728cc585f91d
+    SHA512 b85442ecd70e3d3db029617433d97cc4a6ba01a02dfd354f072e9ea0e7a87a639a7532cb5b1e59f2a7febfbc61b4b2442aa39ce6510622869a4705c44c334f03
     HEAD_REF feature/vulkan-pipeline-preparation
 )
 file(REMOVE_RECURSE "${SOURCE_PATH}/ggml/include" "${SOURCE_PATH}/ggml/src")

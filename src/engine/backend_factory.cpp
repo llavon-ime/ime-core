@@ -45,13 +45,13 @@ namespace internal {
 
 std::shared_ptr<BackendModel> create_backend_model(
     InferenceProvider provider,
-    std::shared_ptr<const CorePaths> paths) {
+    std::shared_ptr<const CorePaths> paths, OutputRange output_range, std::size_t input_vocabulary) {
     switch (provider) {
         case InferenceProvider::llama_cpp:
-            return std::make_shared<LlamaModel>(std::move(paths));
+            return std::make_shared<LlamaModel>(std::move(paths), output_range, input_vocabulary);
         case InferenceProvider::mlx:
 #if IME_CORE_HAS_MLX
-            return std::make_shared<MlxModel>(std::move(paths));
+            return std::make_shared<MlxModel>(std::move(paths), output_range, input_vocabulary);
 #else
             throw std::invalid_argument("MLX inference provider is unavailable in this build");
 #endif

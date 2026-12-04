@@ -62,7 +62,7 @@ void run(const std::filesystem::path& model, const std::filesystem::path& tables
     CoreConfig config;
     config.model_path = model;
     config.tables_dir = tables;
-    config.context_length = 128;
+    config.context_length = 0;
     config.threads = 4;
     config.gpu_layers = 0;
     config.inference_provider = InferenceProvider::llama_cpp;
@@ -71,7 +71,7 @@ void run(const std::filesystem::path& model, const std::filesystem::path& tables
 
     // A backend failure must join the independent table-loading task safely.
     auto invalid_model = config;
-    invalid_model.model_path = tables / "tokens" / "chars.json";
+    invalid_model.model_path = tables / "tokenizer-v2.json";
     expect_startup_failure(std::move(invalid_model));
 
     // All required files exist, so this fails during asynchronous JSON parsing
@@ -80,7 +80,7 @@ void run(const std::filesystem::path& model, const std::filesystem::path& tables
     const auto invalid_tables = temporary.path() / "tables";
     std::filesystem::copy(tables, invalid_tables, std::filesystem::copy_options::recursive);
     {
-        std::ofstream corrupt(invalid_tables / "tokens" / "chars.json", std::ios::trunc);
+        std::ofstream corrupt(invalid_tables / "tokenizer-v2.json", std::ios::trunc);
         corrupt.exceptions(std::ios::badbit | std::ios::failbit);
         corrupt << "{";
     }
@@ -105,6 +105,17 @@ void run(const std::filesystem::path& model, const std::filesystem::path& tables
             throw std::runtime_error("first prediction has no candidates");
         }
     }
+    // The model's native context must replace the old short runtime default.
+    session->prefill(std::u16string(900, u'前'));
+    if (session->predict(std::u16string(900, u'前'), padding).front().candidates.empty())
+        throw std::runtime_error("long native context produced no candidates");
+    // Unseen supplementary scalars use four byte tokens each. This stays
+    // within 1024 characters while crossing the backend's default n_batch.
+    std::u16string byte_context;
+    for (int index = 0; index < 600; ++index) byte_context += u"\U0010FFFF";
+    session->prefill(byte_context);
+    if (session->predict(byte_context, padding).front().candidates.empty())
+        throw std::runtime_error("chunked byte-level context produced no candidates");
 }
 } // namespace
 

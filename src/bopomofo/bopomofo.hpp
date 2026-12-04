@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../utils/core_paths.hpp"
+#include "reading.hpp"
 
 namespace llavon::ime::core::internal {
 
@@ -34,6 +35,11 @@ public:
 
     std::vector<char32_t> lookup_all(const std::u16string& bopomofo) const {
         if (mapping.contains(bopomofo)) return mapping.at(bopomofo);
+        auto canonical = canonical_reading(bopomofo);
+        if (const auto found = mapping.find(canonical); found != mapping.end()) return found->second;
+        // The candidate dictionary stores unmarked first tones with a space.
+        canonical.push_back(u' ');
+        if (const auto found = mapping.find(canonical); found != mapping.end()) return found->second;
         return {};
     }
 };

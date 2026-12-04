@@ -55,16 +55,21 @@ add_library(ime-core STATIC
     include/ime-core/encoding_tables.hpp
     include/ime-core/logger.hpp
     src/bopomofo/bopomofo.hpp
+    src/bopomofo/reading.hpp
     src/engine/backend_factory.cpp
     src/engine/backend_factory.hpp
     src/engine/core_state.cpp
     src/engine/core_state.hpp
     src/engine/engine.hpp
+    src/engine/output_range.hpp
     src/engine/llama_backend.hpp
     src/engine/prediction_engine.cpp
     src/engine/prediction_engine.hpp
+    src/engine/slot_alignment.hpp
     ${IME_CORE_PROVIDER_SOURCES}
     src/engine/tokenizer.hpp
+    src/engine/tokenizer.cpp
+    src/engine/unicode_segmentation.hpp
     src/utils/core_paths.hpp
 )
 add_library(ime-core::ime-core ALIAS ime-core)
@@ -161,7 +166,8 @@ if(IME_CORE_BUILD_TESTS)
     set_target_properties(ime-core-tokenizer-tests PROPERTIES CXX_EXTENSIONS NO)
     target_include_directories(ime-core-tokenizer-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(ime-core-tokenizer-tests PRIVATE
-        IME_CORE_TEST_TABLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/table")
+        IME_CORE_TEST_TABLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/table"
+        IME_CORE_TEST_CASES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/tokenizer_cases.json")
     target_link_libraries(ime-core-tokenizer-tests PRIVATE
         ime-core::ime-core reflectcpp::reflectcpp ${IME_CORE_UTF8_TARGET})
     if(MSVC)
@@ -173,6 +179,8 @@ if(IME_CORE_BUILD_TESTS)
             -Wnon-virtual-dtor -Woverloaded-virtual)
     endif()
     add_test(NAME ime-core-tokenizer-tests COMMAND ime-core-tokenizer-tests)
+    add_test(NAME ime-core-decoder-tests COMMAND ime-core-tokenizer-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/decoder_cases.json")
 
     add_executable(ime-core-prediction-tests tests/prediction_engine_tests.cpp)
     target_compile_features(ime-core-prediction-tests PRIVATE cxx_std_23)
